@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dataquery-ai-backend"
+version = "0.1.0"
+description = "Backend engine for DataQuery AI - privacy-first data analysis"
+authors = [{name = "DataQuery AI Team"}]
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.104.0",
+    "uvicorn[standard]>=0.24.0",
+    "pandas>=2.1.0",
+    "openpyxl>=3.1.0",
+    "duckdb>=0.9.0",
+    "transformers>=4.35.0",
+    "onnxruntime>=1.16.0",
+    "torch>=2.1.0",
+    "apscheduler>=3.10.0",
+    "python-multipart>=0.0.6",
+    "pydantic>=2.4.0",
+    "python-jose[cryptography]>=3.3.0",
+    "passlib[bcrypt]>=1.7.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.21.0",
+    "black>=23.9.0",
+    "isort>=5.12.0",
+    "flake8>=6.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["*"]
+
+[tool.black]
+line-length = 88
+target-version = ['py310']
+
+[tool.isort]
+profile = "black"
+line_length = 88
