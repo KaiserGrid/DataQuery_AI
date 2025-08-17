@@ -60,3 +60,12 @@ yarn.lock
 test_*.py
 *_test.py
 debug_*.py
+
+# AI Model files and directories
+local_*/
+models/
+*.safetensors
+*.bin
+*.onnx
+*.pt
+*.pth
