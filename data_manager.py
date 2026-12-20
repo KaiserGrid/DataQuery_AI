@@ -1,7 +1,7 @@
 """
 Data Manager Module
-Handles data ingestion, session management, SQL safety validation,
-relationship detection, and database operations using materialized DuckDB tables.
+Handles CSV/Excel ingestion, isolated DuckDB sessions, materialized BASE TABLEs,
+strict read-only SQL validation, and cross-table relationship detection.
 """
 
 from __future__ import annotations
@@ -15,18 +15,15 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import duckdb
 import pandas as pd
-from fastapi import HTTPException, UploadFile
 
 logger = logging.getLogger(__name__)
 
-# Allowed leading keywords for read-only analytical queries
 _ALLOWED_START_KEYWORDS = {"SELECT", "WITH", "EXPLAIN", "DESCRIBE", "SHOW", "SUMMARIZE"}
 
-# Keywords that mutate state, touch the filesystem, or attach external resources
 _FORBIDDEN_KEYWORDS = {
     "INSERT",
     "UPDATE",
@@ -55,13 +52,18 @@ _FORBIDDEN_KEYWORDS = {
 }
 
 
+class SessionNotFoundError(KeyError):
+    """Raised when a DuckDB session ID does not exist."""
+
+
+class TableNotFoundError(KeyError):
+    """Raised when a requested table does not exist in the session."""
+
+
 def strip_sql_comments_and_strings(sql: str) -> str:
     """Remove SQL comments and single-quoted string literals for safe keyword inspection."""
-    # Remove block comments /* ... */
     cleaned = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-    # Remove line comments -- ...
     cleaned = re.sub(r"--[^\n]*", " ", cleaned)
-    # Remove single-quoted string literals (handling escaped '')
     cleaned = re.sub(r"'(?:''|[^'])*'", " '' ", cleaned)
     return cleaned
 
@@ -69,19 +71,16 @@ def strip_sql_comments_and_strings(sql: str) -> str:
 def validate_readonly_sql(sql_query: str) -> str:
     """
     Validate that sql_query is a single read-only analytical statement.
-    Returns the normalized SQL (without trailing semicolon) or raises ValueError.
+    Returns normalized SQL (without trailing semicolon) or raises ValueError.
     """
     if not sql_query or not sql_query.strip():
         raise ValueError("SQL query is empty.")
 
     normalized = sql_query.strip()
-    # Allow a single trailing semicolon
     if normalized.endswith(";"):
         normalized = normalized[:-1].strip()
 
     sanitized = strip_sql_comments_and_strings(normalized)
-
-    # Disallow multiple statements
     if ";" in sanitized:
         raise ValueError("Only a single read-only SQL statement is allowed.")
 
@@ -95,10 +94,7 @@ def validate_readonly_sql(sql_query: str) -> str:
             f"Read-only mode: statement starting with '{first_kw}' is not permitted."
         )
 
-    upper_tokens = {t.upper() for t in tokens}
-    blocked = sorted(upper_tokens & _FORBIDDEN_KEYWORDS)
-    # Allow `SHOW TABLES` / `SELECT ...` without false positives on `SET`?
-    # Keep strict blocking for safety.
+    blocked = sorted({t.upper() for t in tokens} & _FORBIDDEN_KEYWORDS)
     if blocked:
         raise ValueError(
             f"Read-only mode: forbidden SQL keyword(s) detected: {', '.join(blocked)}."
@@ -109,16 +105,12 @@ def validate_readonly_sql(sql_query: str) -> str:
 
 def _serialize_value(value: Any) -> Any:
     """Convert DuckDB / pandas values into strictly JSON-safe Python values."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return value
     if isinstance(value, (int, str)):
         return value
     if isinstance(value, float):
-        if math.isnan(value) or math.isinf(value):
-            return None
-        return value
+        return None if (math.isnan(value) or math.isinf(value)) else value
     if isinstance(value, Decimal):
         fval = float(value)
         return None if (math.isnan(fval) or math.isinf(fval)) else fval
@@ -129,25 +121,24 @@ def _serialize_value(value: Any) -> Any:
     try:
         if pd.isna(value):
             return None
-    except Exception:
+    except (TypeError, ValueError):
         pass
     return str(value)
 
 
 def _quote_ident(name: str) -> str:
-    """Safely double-quote a SQL identifier."""
-    escaped = str(name).replace('"', '""')
-    return f'"{escaped}"'
+    return f'"{str(name).replace(chr(34), chr(34) * 2)}"'
 
 
 class DataManager:
     """Manages data sessions with isolated, materialized DuckDB instances."""
 
-    def __init__(self, base_storage_path: str):
+    def __init__(self, base_storage_path: str | Path):
         self.base_storage_path = Path(base_storage_path)
         self.base_storage_path.mkdir(parents=True, exist_ok=True)
-        self.active_sessions: Dict[str, duckdb.DuckDBPyConnection] = {}
-        self.schema_overrides: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.active_sessions: dict[str, duckdb.DuckDBPyConnection] = {}
+        self.schema_overrides: dict[str, dict[str, dict[str, Any]]] = {}
+        self.uploaded_files: dict[str, list[dict[str, Any]]] = {}
         logger.info("DataManager initialized with storage path: %s", base_storage_path)
 
     def _clean_identifier(self, raw_name: str, prefix: str, fallback: str) -> str:
@@ -158,17 +149,11 @@ class DataManager:
             clean_name = f"{prefix}_{clean_name}"
         return clean_name or fallback
 
-    def _clean_column_name(self, column_name: str) -> str:
-        return self._clean_identifier(column_name, "col", "unnamed_column")
-
-    def _clean_table_name(self, table_name: str) -> str:
-        return self._clean_identifier(table_name, "table", "unnamed_table")
-
-    def _dedupe_columns(self, columns: List[Any]) -> List[str]:
-        seen: Dict[str, int] = {}
-        result: List[str] = []
+    def _dedupe_columns(self, columns: list[Any]) -> list[str]:
+        seen: dict[str, int] = {}
+        result: list[str] = []
         for col in columns:
-            base = self._clean_column_name(col)
+            base = self._clean_identifier(col, "col", "unnamed_column")
             count = seen.get(base, 0)
             seen[base] = count + 1
             result.append(base if count == 0 else f"{base}_{count + 1}")
@@ -197,10 +182,10 @@ class DataManager:
         desired_table_name: str,
         df: pd.DataFrame,
         replace: bool = False,
-    ) -> str:
-        """Persist a DataFrame as a real DuckDB BASE TABLE (not a transient view)."""
+    ) -> tuple[str, list[str]]:
         df = df.copy()
-        df.columns = self._dedupe_columns(list(df.columns))
+        deduped_cols = self._dedupe_columns(list(df.columns))
+        df.columns = deduped_cols
 
         table_name = (
             desired_table_name
@@ -210,150 +195,121 @@ class DataManager:
         staging = f"__staging_{uuid.uuid4().hex[:10]}"
         connection.register(staging, df)
         try:
-            q_table = _quote_ident(table_name)
-            q_staging = _quote_ident(staging)
             connection.execute(
-                f"CREATE OR REPLACE TABLE {q_table} AS SELECT * FROM {q_staging}"
+                f"CREATE OR REPLACE TABLE {_quote_ident(table_name)} "
+                f"AS SELECT * FROM {_quote_ident(staging)}"
             )
         finally:
             try:
                 connection.unregister(staging)
             except Exception:
                 pass
-        return table_name
+        return table_name, deduped_cols
 
     def create_session(self) -> str:
-        """Create a new isolated session with its own DuckDB database file."""
         session_id = str(uuid.uuid4())
         session_dir = self.base_storage_path / session_id
         session_dir.mkdir(parents=True, exist_ok=True)
-
-        db_path = session_dir / "data.duckdb"
-        connection = duckdb.connect(str(db_path))
+        connection = duckdb.connect(str(session_dir / "data.duckdb"))
 
         self.active_sessions[session_id] = connection
         self.schema_overrides[session_id] = {}
-        logger.info("Created session %s at %s", session_id, db_path)
+        self.uploaded_files[session_id] = []
         return session_id
 
     def get_connection(self, session_id: str) -> duckdb.DuckDBPyConnection:
         if session_id not in self.active_sessions:
-            raise HTTPException(
-                status_code=404, detail=f"Session {session_id} not found"
-            )
+            raise SessionNotFoundError(f"Session {session_id} not found")
         return self.active_sessions[session_id]
 
     def load_file_from_path(
-        self, session_id: str, file_path: Path, original_filename: str, replace: bool = False
-    ) -> Dict[str, Any]:
-        """Load a CSV or Excel file from disk into materialized DuckDB tables."""
+        self,
+        session_id: str,
+        file_path: Path,
+        original_filename: str,
+        replace: bool = False,
+    ) -> dict[str, Any]:
         connection = self.get_connection(session_id)
-        file_extension = Path(original_filename).suffix.lower()
-        tables_info: Dict[str, Any] = {}
+        ext = Path(original_filename).suffix.lower()
+        tables_info: dict[str, Any] = {}
 
-        if file_extension == ".csv":
+        if ext == ".csv":
             df = pd.read_csv(file_path)
-            desired = self._clean_table_name(Path(original_filename).stem)
-            table_name = self._materialize_dataframe(
+            desired = self._clean_identifier(
+                Path(original_filename).stem, "table", "unnamed_table"
+            )
+            table_name, cols = self._materialize_dataframe(
                 connection, desired, df, replace=replace
             )
-            df_cols = self._dedupe_columns(list(df.columns))
             tables_info[table_name] = {
                 "rows": len(df),
-                "columns": df_cols,
-                "dtypes": {
-                    df_cols[i]: str(dtype) for i, dtype in enumerate(df.dtypes.tolist())
-                },
+                "columns": cols,
+                "dtypes": {cols[i]: str(dt) for i, dt in enumerate(df.dtypes.tolist())},
                 "source_file": original_filename,
             }
-        elif file_extension in {".xlsx", ".xls"}:
+        elif ext in {".xlsx", ".xls"}:
             excel_file = pd.ExcelFile(file_path)
             try:
                 for sheet_name in excel_file.sheet_names:
                     df = pd.read_excel(excel_file, sheet_name=sheet_name)
                     if df.empty and len(df.columns) == 0:
                         continue
-                    desired = self._clean_table_name(sheet_name)
-                    table_name = self._materialize_dataframe(
+                    desired = self._clean_identifier(
+                        sheet_name, "table", "unnamed_table"
+                    )
+                    table_name, cols = self._materialize_dataframe(
                         connection, desired, df, replace=replace
                     )
-                    df_cols = self._dedupe_columns(list(df.columns))
                     tables_info[table_name] = {
                         "rows": len(df),
-                        "columns": df_cols,
+                        "columns": cols,
                         "dtypes": {
-                            df_cols[i]: str(dtype)
-                            for i, dtype in enumerate(df.dtypes.tolist())
+                            cols[i]: str(dt) for i, dt in enumerate(df.dtypes.tolist())
                         },
                         "source_file": f"{original_filename}::{sheet_name}",
                     }
             finally:
                 excel_file.close()
         else:
-            raise HTTPException(
-                status_code=400, detail="Only CSV, XLSX, and XLS files are supported"
-            )
+            raise ValueError("Only CSV, XLSX, and XLS files are supported.")
 
+        self.uploaded_files.setdefault(session_id, []).append(
+            {
+                "name": original_filename,
+                "size": file_path.stat().st_size if file_path.exists() else 0,
+                "uploaded_at": datetime.now().isoformat(),
+                "tables": list(tables_info.keys()),
+            }
+        )
         return tables_info
 
-    async def load_file(
-        self, session_id: str, file: UploadFile, replace: bool = False
-    ) -> Dict[str, Any]:
-        """Load an uploaded CSV or XLSX file into the session's DuckDB database."""
+    def get_uploaded_files(self, session_id: str) -> list[dict[str, Any]]:
         self.get_connection(session_id)
-        session_dir = self.base_storage_path / session_id
-        file_extension = Path(file.filename or "upload.csv").suffix.lower()
-        temp_file_path = session_dir / f"upload_{uuid.uuid4().hex[:8]}{file_extension}"
-
-        try:
-            content = await file.read()
-            temp_file_path.write_bytes(content)
-            return self.load_file_from_path(
-                session_id, temp_file_path, file.filename or "upload.csv", replace=replace
-            )
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error("Failed to load file %s: %s", file.filename, e)
-            raise HTTPException(status_code=500, detail=f"Failed to process file: {e}")
-        finally:
-            if temp_file_path.exists():
-                temp_file_path.unlink()
+        return self.uploaded_files.get(session_id, [])
 
     def execute_query_detailed(
         self, session_id: str, sql_query: str
-    ) -> Tuple[List[Dict[str, Any]], List[str], float, str]:
-        """Validate and execute a read-only SQL query, returning (rows, cols, ms, safe_sql)."""
+    ) -> tuple[list[dict[str, Any]], list[str], float, str]:
         connection = self.get_connection(session_id)
-        try:
-            safe_sql = validate_readonly_sql(sql_query)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        safe_sql = validate_readonly_sql(sql_query)
 
         t0 = time.perf_counter()
-        try:
-            cursor = connection.execute(safe_sql)
-            raw_rows = cursor.fetchall()
-            columns = [desc[0] for desc in cursor.description] if cursor.description else []
-            elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        cursor = connection.execute(safe_sql)
+        raw_rows = cursor.fetchall()
+        columns = [desc[0] for desc in cursor.description] if cursor.description else []
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
-            data = [
-                {columns[i]: _serialize_value(row[i]) for i in range(len(columns))}
-                for row in raw_rows
-            ]
-            return data, columns, elapsed_ms, safe_sql
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error("Query failed: %s | Error: %s", safe_sql, e)
-            raise HTTPException(status_code=400, detail=f"Query execution failed: {e}")
+        data = [
+            {columns[i]: _serialize_value(row[i]) for i in range(len(columns))}
+            for row in raw_rows
+        ]
+        return data, columns, elapsed_ms, safe_sql
 
-    def execute_query(self, session_id: str, sql_query: str) -> List[Dict[str, Any]]:
+    def execute_query(self, session_id: str, sql_query: str) -> list[dict[str, Any]]:
         data, _, _, _ = self.execute_query_detailed(session_id, sql_query)
         return data
 
-    def explain_sql(self, session_id: str, sql_query: str) -> Tuple[bool, Optional[str]]:
-        """Dry-run validate SQL against DuckDB using EXPLAIN."""
+    def explain_sql(self, session_id: str, sql_query: str) -> tuple[bool, str | None]:
         connection = self.get_connection(session_id)
         try:
             safe_sql = validate_readonly_sql(sql_query)
@@ -372,41 +328,43 @@ class DataManager:
             ).fetchall()
         }
         if table_name not in existing:
-            raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found")
+            raise TableNotFoundError(f"Table '{table_name}' not found")
         connection.execute(f"DROP TABLE {_quote_ident(table_name)}")
-        overrides = self.schema_overrides.get(session_id, {})
-        overrides.pop(table_name, None)
+        self.schema_overrides.get(session_id, {}).pop(table_name, None)
 
     def save_schema_overrides(
-        self, session_id: str, overrides: Dict[str, Dict[str, Any]]
+        self, session_id: str, overrides: dict[str, dict[str, Any]]
     ) -> None:
         self.get_connection(session_id)
         self.schema_overrides[session_id] = overrides
 
-    def get_schema_overrides(self, session_id: str) -> Dict[str, Dict[str, Any]]:
+    def get_schema_overrides(self, session_id: str) -> dict[str, dict[str, Any]]:
         return self.schema_overrides.get(session_id, {})
 
     def detect_relationships(
-        self, session_id: str, schema: Dict[str, Any]
-    ) -> List[Dict[str, Any]]:
-        """Detect likely join keys across multiple loaded tables."""
+        self, schema: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         tables = list(schema.keys())
         if len(tables) < 2:
             return []
 
-        relationships: List[Dict[str, Any]] = []
-        seen = set()
+        relationships: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str, str]] = set()
 
         for i in range(len(tables)):
             for j in range(i + 1, len(tables)):
                 t1, t2 = tables[i], tables[j]
-                cols1 = {c["name"]: c for c in schema[t1]["columns"]}
-                cols2 = {c["name"]: c for c in schema[t2]["columns"]}
+                cols1 = {c["name"] for c in schema[t1]["columns"]}
+                cols2 = {c["name"] for c in schema[t2]["columns"]}
 
-                # 1. Exact shared column names that look like keys/ids
-                for col in set(cols1.keys()) & set(cols2.keys()):
+                for col in sorted(cols1 & cols2):
                     low = col.lower()
-                    if low == "id" or low.endswith("_id") or low.endswith("_key") or low.endswith("_code"):
+                    if (
+                        low == "id"
+                        or low.endswith("_id")
+                        or low.endswith("_key")
+                        or low.endswith("_code")
+                    ):
                         key = (t1, col, t2, col)
                         if key not in seen:
                             seen.add(key)
@@ -421,7 +379,6 @@ class DataManager:
                                 }
                             )
 
-                # 2. `<table>_id` -> `id` convention (e.g. orders.customer_id -> customers.id)
                 for col1 in cols1:
                     if col1.endswith("_id"):
                         stem = col1[:-3]
@@ -436,7 +393,7 @@ class DataManager:
                                         "right_table": t2,
                                         "right_column": "id",
                                         "confidence": 0.85,
-                                        "reason": f"Foreign key naming match ({t1}.{col1} → {t2}.id)",
+                                        "reason": f"Foreign key match ({t1}.{col1} → {t2}.id)",
                                     }
                                 )
                 for col2 in cols2:
@@ -453,96 +410,77 @@ class DataManager:
                                         "right_table": t1,
                                         "right_column": "id",
                                         "confidence": 0.85,
-                                        "reason": f"Foreign key naming match ({t2}.{col2} → {t1}.id)",
+                                        "reason": f"Foreign key match ({t2}.{col2} → {t1}.id)",
                                     }
                                 )
 
         relationships.sort(key=lambda r: r["confidence"], reverse=True)
         return relationships
 
-    def get_schema(self, session_id: str) -> Dict[str, Any]:
-        """Get schema info, row counts, sample rows, and distinct hints for all tables."""
+    def get_schema(self, session_id: str) -> dict[str, Any]:
         connection = self.get_connection(session_id)
+        tables_result = connection.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'main' AND table_type = 'BASE TABLE' "
+            "ORDER BY table_name"
+        ).fetchall()
 
-        try:
-            tables_result = connection.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = 'main' AND table_type = 'BASE TABLE' "
-                "ORDER BY table_name"
+        schema: dict[str, Any] = {}
+        for (table_name,) in tables_result:
+            columns_result = connection.execute(
+                "SELECT column_name, data_type, is_nullable "
+                "FROM information_schema.columns "
+                "WHERE table_name = ? AND table_schema = 'main' "
+                "ORDER BY ordinal_position",
+                [table_name],
             ).fetchall()
 
-            schema: Dict[str, Any] = {}
-            for (table_name,) in tables_result:
-                columns_result = connection.execute(
-                    "SELECT column_name, data_type, is_nullable "
-                    "FROM information_schema.columns "
-                    "WHERE table_name = ? AND table_schema = 'main' "
-                    "ORDER BY ordinal_position",
-                    [table_name],
-                ).fetchall()
+            q_table = _quote_ident(table_name)
+            try:
+                row_count = connection.execute(f"SELECT COUNT(*) FROM {q_table}").fetchone()[0]
+            except Exception:
+                row_count = 0
 
-                q_table = _quote_ident(table_name)
-                try:
-                    row_count = connection.execute(
-                        f"SELECT COUNT(*) FROM {q_table}"
-                    ).fetchone()[0]
-                except Exception:
-                    row_count = 0
+            try:
+                cur = connection.execute(f"SELECT * FROM {q_table} LIMIT 5")
+                sample_rows = cur.fetchall()
+                sample_cols = [desc[0] for desc in cur.description] if cur.description else []
+                sample_data = [
+                    {sample_cols[i]: _serialize_value(row[i]) for i in range(len(sample_cols))}
+                    for row in sample_rows
+                ]
+            except Exception:
+                sample_data = []
 
-                try:
-                    sample_cursor = connection.execute(
-                        f"SELECT * FROM {q_table} LIMIT 5"
-                    )
-                    sample_rows = sample_cursor.fetchall()
-                    sample_cols = (
-                        [desc[0] for desc in sample_cursor.description]
-                        if sample_cursor.description
-                        else []
-                    )
-                    sample_data = [
-                        {sample_cols[i]: _serialize_value(row[i]) for i in range(len(sample_cols))}
-                        for row in sample_rows
-                    ]
-                except Exception as sample_err:
-                    logger.warning(
-                        "Failed to read sample rows for %s: %s", table_name, sample_err
-                    )
-                    sample_data = []
+            schema[table_name] = {
+                "row_count": int(row_count),
+                "columns": [
+                    {
+                        "name": col_name,
+                        "type": data_type,
+                        "nullable": is_nullable == "YES",
+                    }
+                    for col_name, data_type, is_nullable in columns_result
+                ],
+                "sample_data": sample_data,
+            }
 
-                schema[table_name] = {
-                    "row_count": int(row_count),
-                    "columns": [
-                        {
-                            "name": col_name,
-                            "type": data_type,
-                            "nullable": is_nullable == "YES",
-                        }
-                        for col_name, data_type, is_nullable in columns_result
-                    ],
-                    "sample_data": sample_data,
-                }
-
-            return schema
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error("Failed to get schema for session %s: %s", session_id, e)
-            raise HTTPException(status_code=500, detail=f"Failed to get schema: {e}")
+        return schema
 
     def close_session(self, session_id: str) -> None:
-        if session_id in self.active_sessions:
+        conn = self.active_sessions.pop(session_id, None)
+        if conn is not None:
             try:
-                self.active_sessions[session_id].close()
-            finally:
-                del self.active_sessions[session_id]
+                conn.close()
+            except Exception:
+                pass
         self.schema_overrides.pop(session_id, None)
+        self.uploaded_files.pop(session_id, None)
 
         session_dir = self.base_storage_path / session_id
         if session_dir.exists():
             shutil.rmtree(session_dir, ignore_errors=True)
-            logger.info("Session %s closed and cleaned up", session_id)
 
     def cleanup_all_sessions(self) -> None:
         for session_id in list(self.active_sessions.keys()):
             self.close_session(session_id)
-        logger.info("All sessions cleaned up")

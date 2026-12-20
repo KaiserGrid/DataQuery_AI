@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DataQuery AI — Local DuckDB Analytics</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body class="liquid-canvas">
+  <div id="app" class="app-shell">
+    <!-- Floating reopen button when sidebar is collapsed -->
+    <button id="sidebar-open-btn" class="sidebar-fab glass-surface hidden" title="Open sidebar" aria-label="Open sidebar">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+    </button>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar glass-surface">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-icon">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 16v-5"/><path d="M12 16V8"/><path d="M17 16v-3"/></svg>
+          </div>
+          <div>
+            <div class="brand-title">DataQuery AI</div>
+            <div class="brand-sub">LOCAL DUCKDB v0.3</div>
+          </div>
+        </div>
+        <button id="sidebar-close-btn" class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-view="upload">
+          <span class="nav-left">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>Upload Data</span>
+          </span>
+          <span id="badge-files" class="nav-badge hidden">0</span>
+        </button>
+
+        <button class="nav-item" data-view="schema" id="nav-schema" disabled>
+          <span class="nav-left">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            <span>Data Schema</span>
+          </span>
+          <span id="badge-tables" class="nav-badge hidden">0t</span>
+        </button>
+
+        <button class="nav-item" data-view="chat" id="nav-chat" disabled>
+          <span class="nav-left">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>Query Data</span>
+          </span>
+          <span id="badge-messages" class="nav-badge hidden">0</span>
+        </button>
+
+        <div class="nav-divider"></div>
+
+        <button class="nav-item" data-view="provider" id="nav-provider">
+          <span class="nav-left">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+            <span>AI Provider</span>
+          </span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-actions">
+          <button id="theme-toggle-btn" class="btn-secondary btn-sm">
+            <span id="theme-label">☀ Light</span>
+          </button>
+          <button id="reset-session-btn" class="btn-secondary btn-sm" title="Start a fresh DuckDB session">
+            ↻ Reset
+          </button>
+        </div>
+
+        <div class="status-card">
+          <div class="status-row">
+            <span class="status-left"><span class="dot-green"></span>Local DuckDB</span>
+            <span class="mono-tag tag-green">AIR-GAPPED</span>
+          </div>
+          <div class="status-row">
+            <span class="status-left muted">NL2SQL Engine</span>
+            <span id="sidebar-provider" class="mono-tag tag-blue">RULES</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main id="main-content" class="main-content">
+      <!-- UPLOAD VIEW -->
+      <section id="view-upload" class="view active">
+        <header class="view-header glass-surface">
+          <div>
+            <h1>Upload Data</h1>
+            <p class="subtitle">Drop one or more CSV / Excel files to materialize them into local DuckDB tables</p>
+          </div>
+        </header>
+        <div class="view-body">
+          <div class="container-narrow">
+            <div class="card">
+              <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload CSV or Excel files">
+                <input id="file-input" type="file" accept=".csv,.xlsx,.xls" multiple hidden />
+                <div class="dropzone-icon">
+                  <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </div>
+                <p id="dropzone-title" class="dropzone-title">Drag &amp; drop CSV or Excel files</p>
+                <p class="dropzone-sub">or click to browse • multiple files supported for JOIN queries</p>
+                <p class="dropzone-meta">.CSV · .XLSX · .XLS · 100% LOCAL</p>
+              </div>
+              <div id="upload-error" class="alert alert-error hidden"></div>
+            </div>
+
+            <div id="uploaded-files-card" class="card hidden">
+              <div class="card-header-row">
+                <h3>Loaded Files</h3>
+                <button id="go-schema-btn" class="btn-primary btn-sm">Review Schema →</button>
+              </div>
+              <div id="uploaded-files-list" class="file-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SCHEMA VIEW -->
+      <section id="view-schema" class="view">
+        <header class="view-header glass-surface">
+          <div>
+            <h1>Data Schema</h1>
+            <p id="schema-subtitle" class="subtitle">0 materialized tables</p>
+          </div>
+          <div class="header-actions">
+            <button id="refresh-schema-btn" class="btn-secondary btn-sm">↻ Refresh</button>
+            <button id="go-chat-btn" class="btn-primary btn-sm">Query Data →</button>
+          </div>
+        </header>
+        <div class="view-body">
+          <div id="schema-container" class="container-wide"></div>
+        </div>
+      </section>
+
+      <!-- CHAT / QUERY VIEW -->
+      <section id="view-chat" class="view">
+        <header class="view-header glass-surface">
+          <div>
+            <h1>Query Your Data</h1>
+            <p class="subtitle">Ask in plain English or inspect, edit, and re-run DuckDB SQL directly</p>
+          </div>
+        </header>
+        <div id="chat-scroll" class="view-body chat-body">
+          <div id="chat-messages" class="container-wide chat-messages"></div>
+        </div>
+        <footer class="chat-composer glass-surface">
+          <form id="chat-form" class="composer-inner">
+            <input
+              id="chat-input"
+              type="text"
+              class="input-field"
+              placeholder="Ask a question about your data (e.g., total revenue by region, join orders and customers)..."
+              autocomplete="off"
+            />
+            <button id="chat-send-btn" type="submit" class="btn-primary">Ask →</button>
+          </form>
+        </footer>
+      </section>
+
+      <!-- AI PROVIDER SETTINGS VIEW -->
+      <section id="view-provider" class="view">
+        <header class="view-header glass-surface">
+          <div>
+            <h1>AI Provider</h1>
+            <p class="subtitle">Connect Ollama, llama.cpp, vLLM, or any OpenAI-compatible server — or stay 100% air-gapped with built-in DuckDB rules</p>
+          </div>
+          <div class="header-actions">
+            <button id="provider-reset-btn" class="btn-secondary btn-sm">Use Built-in Rules</button>
+          </div>
+        </header>
+        <div class="view-body">
+          <div class="container-narrow">
+            <div class="preset-grid" id="preset-grid"></div>
+
+            <form id="provider-form" class="card form-stack">
+              <div class="form-row-2">
+                <label class="field">
+                  <span class="field-label">Base URL</span>
+                  <input id="prov-base-url" type="url" class="input-field mono" placeholder="http://127.0.0.1:11434" />
+                </label>
+                <label class="field">
+                  <span class="field-label">API Key <small class="muted">(optional — stored locally, masked)</small></span>
+                  <input id="prov-api-key" type="password" class="input-field mono" placeholder="Leave blank if not required" autocomplete="off" />
+                </label>
+              </div>
+
+              <div class="form-row-model">
+                <label class="field flex-1">
+                  <span class="field-label">Model Name</span>
+                  <input id="prov-model" type="text" class="input-field mono" list="prov-models-list" placeholder="e.g. qwen2.5-coder:7b or meta-llama/..." />
+                  <datalist id="prov-models-list"></datalist>
+                </label>
+                <button id="prov-fetch-models-btn" type="button" class="btn-secondary btn-fetch">Fetch Models</button>
+              </div>
+
+              <div class="form-row-2">
+                <label class="field">
+                  <span class="field-label">Temperature</span>
+                  <input id="prov-temp" type="number" step="0.1" min="0" max="1.5" value="0" class="input-field mono" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Timeout (seconds)</span>
+                  <input id="prov-timeout" type="number" min="5" max="180" value="45" class="input-field mono" />
+                </label>
+              </div>
+
+              <div id="prov-key-hint" class="muted small hidden"></div>
+              <div id="prov-status-box" class="alert hidden"></div>
+
+              <div class="form-actions">
+                <label class="checkbox-inline" id="prov-clear-key-wrap">
+                  <input id="prov-clear-key" type="checkbox" />
+                  <span>Clear saved API key</span>
+                </label>
+                <div class="header-actions">
+                  <button id="prov-test-btn" type="button" class="btn-secondary">Test Connection</button>
+                  <button id="prov-save-btn" type="submit" class="btn-primary">Save &amp; Activate</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Tooltip for interactive SVG charts -->
+  <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+
+  <script src="{{ url_for('static', filename='js/charts.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

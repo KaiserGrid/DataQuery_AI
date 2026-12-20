@@ -1,72 +1,38 @@
-# Dependencies
-node_modules/
-frontend/node_modules/
+# Python & uv
+.venv/
+venv/
+env/
 __pycache__/
 *.pyc
-backend/.pytest_cache/
-
-# Build outputs
-frontend/dist/
-backend/dist/
-backend/build/
+.pytest_cache/
 *.egg-info/
+dist/
+build/
+
+# Local data & API credentials (NEVER commit API keys!)
+config/
+sessions/
+*.duckdb
 
 # Environment files
 .env
 .env.local
-.env.development.local
-.env.test.local
-.env.production.local
 
-# Python virtual environment
-.venv/
-venv/
-env/
-
-# IDE files
+# IDE & OS
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
-# OS files
 .DS_Store
 Thumbs.db
 *.log
-
-# Session data
-backend/sessions/
-*.duckdb
-
-# Temporary files
 *.tmp
-*.temp
 temp/
 tmp/
 
-# Package manager files
-package-lock.json
-yarn.lock
-
-# Build artifacts
-*.exe
-*.dmg
-*.AppImage
-*.deb
-*.rpm
-
-# Test files
+# Scratch tests (keep repo test suite tracked)
 test_*.py
 *_test.py
 debug_*.py
-!backend/tests/test_*.py
-
-# AI Model files and directories
-local_*/
-models/
-*.safetensors
-*.bin
-*.onnx
-*.pt
-*.pth
+!tests/test_*.py

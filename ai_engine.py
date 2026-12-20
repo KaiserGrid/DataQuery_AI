@@ -1,40 +1,75 @@
 """
-AI Engine Module
-Schema-aware, multi-table NL2SQL engine for DuckDB with pluggable local providers:
-1. Ollama (optional local HTTP LLM at OLLAMA_BASE_URL, zero cloud)
-2. Local T5 / Transformers seq2seq model (optional ML extra)
-3. ONNX Runtime model detection hook
-4. Upgraded deterministic DuckDB rule engine with JOIN support & value matching
+AI Engine Module — Universal Provider Architecture (Zero Hardcoded ML Models)
+
+Supports configuring any local or remote AI endpoint dynamically:
+- rules: Built-in zero-dependency DuckDB NL2SQL engine (always available offline)
+- ollama: Ollama daemon (default http://127.0.0.1:11434)
+- llamacpp: llama.cpp server (OpenAI-compatible http://127.0.0.1:8080/v1)
+- vllm: vLLM server (OpenAI-compatible http://127.0.0.1:8001/v1)
+- openai_compatible: Any OpenAI-compatible API (LM Studio, LocalAI, Groq, OpenRouter, OpenAI, etc.)
+
+All LLM providers use a schema-aware DuckDB prompt + 1-shot EXPLAIN validation & self-repair loop.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 import duckdb
 import requests
 
 logger = logging.getLogger(__name__)
 
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "rules": {
+        "label": "Built-in Rules",
+        "description": "Zero-dependency local DuckDB rule engine (always air-gapped).",
+        "default_base_url": "",
+        "needs_model": False,
+        "api_style": "rules",
+    },
+    "ollama": {
+        "label": "Ollama",
+        "description": "Local Ollama daemon (/api/tags & /api/generate).",
+        "default_base_url": "http://127.0.0.1:11434",
+        "needs_model": True,
+        "api_style": "ollama",
+    },
+    "llamacpp": {
+        "label": "llama.cpp",
+        "description": "llama-server OpenAI-compatible endpoint (/v1/chat/completions).",
+        "default_base_url": "http://127.0.0.1:8080/v1",
+        "needs_model": True,
+        "api_style": "openai",
+    },
+    "vllm": {
+        "label": "vLLM",
+        "description": "vLLM OpenAI-compatible inference server (/v1/chat/completions).",
+        "default_base_url": "http://127.0.0.1:8001/v1",
+        "needs_model": True,
+        "api_style": "openai",
+    },
+    "openai_compatible": {
+        "label": "Custom OpenAI-Compatible",
+        "description": "LM Studio, LocalAI, OpenRouter, Groq, Together, OpenAI, etc.",
+        "default_base_url": "http://127.0.0.1:1234/v1",
+        "needs_model": True,
+        "api_style": "openai",
+    },
+}
+
 _NUMERIC_TYPES = (
-    "INT",
-    "INTEGER",
-    "BIGINT",
-    "SMALLINT",
-    "TINYINT",
-    "UBIGINT",
-    "UINTEGER",
-    "DOUBLE",
-    "FLOAT",
-    "REAL",
-    "DECIMAL",
-    "NUMERIC",
-    "HUGEINT",
+    "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT",
+    "UBIGINT", "UINTEGER", "DOUBLE", "FLOAT", "REAL",
+    "DECIMAL", "NUMERIC", "HUGEINT",
 )
 _DATE_TYPES = ("DATE", "TIMESTAMP", "DATETIME", "TIME")
 _STOPWORDS = {
@@ -47,11 +82,37 @@ _STOPWORDS = {
 
 
 @dataclass
+class ProviderConfig:
+    provider: str = "rules"
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+    temperature: float = 0.0
+    timeout_s: int = 45
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Never expose raw API keys over HTTP."""
+        masked = ""
+        if self.api_key:
+            tail = self.api_key[-4:] if len(self.api_key) >= 4 else ""
+            masked = f"••••{tail}"
+        return {
+            "provider": self.provider,
+            "base_url": self.base_url,
+            "model": self.model,
+            "has_api_key": bool(self.api_key),
+            "api_key_masked": masked,
+            "temperature": self.temperature,
+            "timeout_s": self.timeout_s,
+        }
+
+
+@dataclass
 class GenerationResult:
     sql: str
     provider: str
     explanation: str
-    warnings: List[str]
+    warnings: list[str]
 
 
 def _quote_ident(name: str) -> str:
@@ -59,143 +120,234 @@ def _quote_ident(name: str) -> str:
 
 
 def _extract_sql_from_text(text: str) -> str:
-    """Extract clean SQL from LLM output that may include markdown fences."""
+    """Extract clean SQL from LLM output that may contain markdown code fences."""
     fence = re.search(r"```(?:sql)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         return fence.group(1).strip().rstrip(";")
-    # Fallback: take from first SELECT or WITH
-    m = re.search(r"\b(WITH|SELECT)\b.*", text, flags=re.DOTALL | re.IGNORECASE)
-    if m:
-        candidate = m.group(0).strip()
-        # Cut off at first semicolon
-        return candidate.split(";")[0].strip()
+    match = re.search(r"\b(WITH|SELECT)\b.*", text, flags=re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(0).strip().split(";")[0].strip()
     return text.strip().rstrip(";")
 
 
+def _normalize_openai_v1_url(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    if not url:
+        return ""
+    if not url.endswith("/v1") and "/v1/" not in url:
+        # Leave custom versioned paths alone (e.g. /api/v1)
+        if not re.search(r"/v\d+$", url):
+            url = f"{url}/v1"
+    return url
+
+
+def _auth_headers(api_key: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    return headers
+
+
 class AIEngine:
-    """Schema-aware multi-table NL2SQL and schema inference engine."""
+    """Universal configurable NL2SQL engine with DuckDB validation & retry."""
 
-    def __init__(self):
-        self.ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "")
-        self.ollama_available = False
-        self.ollama_models: List[str] = []
+    def __init__(self, config_path: str | Path = "config/provider.json"):
+        self.config_path = Path(config_path)
+        self.config = self._load_config()
 
-        self.tokenizer = None
-        self.model = None
-        self.model_loaded = False
-        self.t5_model_path: Optional[str] = None
-        self.onnx_model_path: Optional[str] = None
-        self.device = "cpu"
-
-        self._detect_ollama()
-        self._detect_onnx()
-        self._init_optional_t5()
-
-    def _detect_ollama(self) -> None:
-        """Probe local Ollama daemon (short timeout so startup stays instant)."""
-        try:
-            resp = requests.get(f"{self.ollama_url}/api/tags", timeout=1.0)
-            if resp.status_code == 200:
-                models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
-                self.ollama_models = models
-                if models:
-                    self.ollama_available = True
-                    if not self.ollama_model:
-                        preferred = [
-                            m for m in models
-                            if any(k in m.lower() for k in ("sql", "coder", "qwen", "llama", "gemma", "mistral"))
-                        ]
-                        self.ollama_model = preferred[0] if preferred else models[0]
-                    logger.info("Ollama detected with model: %s", self.ollama_model)
-        except Exception:
-            self.ollama_available = False
-
-    def _detect_onnx(self) -> None:
-        for base in ("./models", "../models"):
-            p = Path(base)
-            if p.exists():
-                found = list(p.rglob("*.onnx"))
-                if found:
-                    self.onnx_model_path = str(found[0])
-                    logger.info("ONNX model detected at %s", self.onnx_model_path)
-                    return
-
-    def _init_optional_t5(self) -> None:
-        """Lazily load local T5 model only if both files and ML packages are installed."""
-        candidate_paths = [
-            "./models/t5_base_wikisql",
-            "./models/t5_small_nl2sql",
-            "../models/t5_base_wikisql",
-            "../models/t5_small_nl2sql",
-            "../local_t5_nl2sql",
-        ]
-        existing = [Path(p) for p in candidate_paths if Path(p).exists()]
-        if not existing:
-            logger.info("No local T5 model directories found; using Ollama/rules.")
-            return
-
-        try:
-            import torch
-            from transformers import T5ForConditionalGeneration, T5Tokenizer
-        except ImportError:
-            logger.info("Optional ML packages (torch/transformers) not installed.")
-            return
-
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        for model_path in existing:
+    def _load_config(self) -> ProviderConfig:
+        # 1. Load persisted local config if present
+        if self.config_path.exists():
             try:
-                self.tokenizer = T5Tokenizer.from_pretrained(str(model_path))
-                self.model = T5ForConditionalGeneration.from_pretrained(str(model_path))
-                self.model.to(self.device)
-                self.model.eval()
-                self.model_loaded = True
-                self.t5_model_path = str(model_path)
-                logger.info("Loaded local T5 model from %s (%s)", model_path, self.device)
-                return
-            except Exception as e:
-                logger.warning("Failed loading T5 model from %s: %s", model_path, e)
+                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                provider = str(raw.get("provider", "rules")).lower()
+                if provider not in PROVIDER_PRESETS:
+                    provider = "rules"
+                return ProviderConfig(
+                    provider=provider,
+                    base_url=str(raw.get("base_url", "")),
+                    model=str(raw.get("model", "")),
+                    api_key=str(raw.get("api_key", "")),
+                    temperature=float(raw.get("temperature", 0.0)),
+                    timeout_s=int(raw.get("timeout_s", 45)),
+                )
+            except Exception as exc:
+                logger.warning("Failed to load provider config: %s", exc)
 
-    def get_status(self) -> Dict[str, Any]:
-        active = "ollama" if self.ollama_available else ("t5" if self.model_loaded else "rules")
+        # 2. Environment variable defaults (optional convenience)
+        env_provider = os.getenv("DATAQUERY_PROVIDER", "").strip().lower()
+        if env_provider in PROVIDER_PRESETS:
+            return ProviderConfig(
+                provider=env_provider,
+                base_url=os.getenv(
+                    "DATAQUERY_BASE_URL",
+                    PROVIDER_PRESETS[env_provider]["default_base_url"],
+                ),
+                model=os.getenv("DATAQUERY_MODEL", ""),
+                api_key=os.getenv("DATAQUERY_API_KEY", ""),
+            )
+
+        return ProviderConfig(provider="rules")
+
+    def save_config(self, updates: dict[str, Any]) -> ProviderConfig:
+        provider = str(updates.get("provider", self.config.provider)).strip().lower()
+        if provider not in PROVIDER_PRESETS:
+            raise ValueError(
+                f"Unsupported provider '{provider}'. Choose from: {', '.join(PROVIDER_PRESETS)}"
+            )
+
+        base_url = str(
+            updates.get("base_url", PROVIDER_PRESETS[provider]["default_base_url"])
+        ).strip().rstrip("/")
+        model = str(updates.get("model", "")).strip()
+
+        # Keep existing API key if UI leaves the field untouched / blank unless explicitly cleared
+        clear_key = bool(updates.get("clear_api_key", False))
+        incoming_key = updates.get("api_key")
+        if clear_key:
+            api_key = ""
+        elif incoming_key is not None and str(incoming_key).strip() != "":
+            api_key = str(incoming_key).strip()
+        elif provider == self.config.provider and base_url == self.config.base_url:
+            api_key = self.config.api_key
+        else:
+            api_key = ""
+
+        try:
+            temperature = max(0.0, min(1.5, float(updates.get("temperature", 0.0))))
+        except (TypeError, ValueError):
+            temperature = 0.0
+        try:
+            timeout_s = max(5, min(180, int(updates.get("timeout_s", 45))))
+        except (TypeError, ValueError):
+            timeout_s = 45
+
+        self.config = ProviderConfig(
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            temperature=temperature,
+            timeout_s=timeout_s,
+        )
+
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps(asdict(self.config), indent=2), encoding="utf-8"
+        )
+        return self.config
+
+    def get_status(self) -> dict[str, Any]:
+        preset = PROVIDER_PRESETS.get(self.config.provider, PROVIDER_PRESETS["rules"])
+        active_label = (
+            f"{self.config.provider}:{self.config.model}"
+            if self.config.provider != "rules" and self.config.model
+            else self.config.provider
+        )
         return {
-            "active_provider": active,
-            "ollama": {
-                "available": self.ollama_available,
-                "url": self.ollama_url,
-                "model": self.ollama_model or None,
-                "models": self.ollama_models,
-            },
-            "t5": {
-                "available": self.model_loaded,
-                "path": self.t5_model_path,
-                "device": self.device,
-            },
-            "onnx": {
-                "detected": self.onnx_model_path is not None,
-                "path": self.onnx_model_path,
-            },
-            "rules": {"available": True},
+            "active_provider": active_label,
+            "config": self.config.to_public_dict(),
+            "preset_label": preset["label"],
+            "presets": PROVIDER_PRESETS,
         }
+
+    # ------------------------------------------------------------------
+    # Provider discovery & connectivity check (live from Settings UI)
+    # ------------------------------------------------------------------
+    def list_models(
+        self,
+        provider: str,
+        base_url: str,
+        api_key: str = "",
+        timeout_s: int = 8,
+    ) -> list[str]:
+        provider = (provider or "rules").strip().lower()
+        if provider == "rules":
+            return []
+        if not base_url:
+            raise ValueError("Base URL is required to list models.")
+
+        key = api_key.strip() or (
+            self.config.api_key
+            if provider == self.config.provider and base_url.rstrip("/") == self.config.base_url
+            else ""
+        )
+        headers = _auth_headers(key)
+        clean_url = base_url.strip().rstrip("/")
+
+        if provider == "ollama":
+            resp = requests.get(f"{clean_url}/api/tags", headers=headers, timeout=timeout_s)
+            resp.raise_for_status()
+            data = resp.json()
+            return sorted(
+                m["name"] for m in data.get("models", []) if isinstance(m, dict) and m.get("name")
+            )
+
+        v1_url = _normalize_openai_v1_url(clean_url)
+        resp = requests.get(f"{v1_url}/models", headers=headers, timeout=timeout_s)
+        resp.raise_for_status()
+        data = resp.json()
+        models = data.get("data", [])
+        return sorted(
+            m["id"] for m in models if isinstance(m, dict) and m.get("id")
+        )
+
+    def test_connection(
+        self,
+        provider: str,
+        base_url: str,
+        model: str = "",
+        api_key: str = "",
+    ) -> dict[str, Any]:
+        provider = (provider or "rules").strip().lower()
+        if provider == "rules":
+            return {
+                "ok": True,
+                "provider": "rules",
+                "latency_ms": 0.0,
+                "models": [],
+                "message": "Built-in DuckDB rule engine is ready (100% offline).",
+            }
+
+        t0 = time.perf_counter()
+        try:
+            models = self.list_models(provider, base_url, api_key=api_key, timeout_s=8)
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            msg = f"Connected to {PROVIDER_PRESETS[provider]['label']} ({len(models)} model(s) found)."
+            if model and models and model not in models:
+                msg += f" Note: '{model}' was not listed in /models."
+            return {
+                "ok": True,
+                "provider": provider,
+                "latency_ms": latency_ms,
+                "models": models,
+                "message": msg,
+            }
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            return {
+                "ok": False,
+                "provider": provider,
+                "latency_ms": latency_ms,
+                "models": [],
+                "message": f"Connection failed: {exc}",
+            }
 
     # ------------------------------------------------------------------
     # Schema inference & relationship enrichment
     # ------------------------------------------------------------------
     def infer_schema(
         self,
-        connection: duckdb.DuckDBPyConnection,
-        basic_schema: Dict[str, Any],
-        relationships: Optional[List[Dict[str, Any]]] = None,
-        overrides: Optional[Dict[str, Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        """Enrich basic DuckDB schema with semantic types, descriptions, keys, and suggestions."""
+        basic_schema: dict[str, Any],
+        relationships: list[dict[str, Any]] | None = None,
+        overrides: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         relationships = relationships or []
         overrides = overrides or {}
-        enhanced_schema: Dict[str, Any] = {}
+        enhanced_schema: dict[str, Any] = {}
 
         for table_name, table_info in basic_schema.items():
-            table_override = overrides.get(table_name, {})
-            col_overrides = table_override.get("columns", {})
+            col_overrides = overrides.get(table_name, {}).get("columns", {})
             table_rels = [
                 r for r in relationships
                 if r["left_table"] == table_name or r["right_table"] == table_name
@@ -204,19 +356,20 @@ class AIEngine:
             for column in table_info["columns"]:
                 cname = column["name"]
                 ov = col_overrides.get(cname, {})
-                inferred_type = self._infer_semantic_type(cname, column["type"], table_info.get("sample_data", []))
+                inferred = self._infer_semantic_type(
+                    cname, column["type"], table_info.get("sample_data", [])
+                )
                 enhanced_cols.append(
                     {
                         "name": cname,
                         "type": column["type"],
                         "nullable": column["nullable"],
-                        "semantic_type": ov.get("semantic_type") or inferred_type,
-                        "description": ov.get("description") or self._generate_column_description(cname),
-                        "is_primary_key": self._is_likely_primary_key(cname),
-                        "is_foreign_key": self._is_likely_foreign_key(cname),
+                        "semantic_type": ov.get("semantic_type") or inferred,
+                        "description": ov.get("description") or self._generate_description(cname),
+                        "is_primary_key": cname.lower() in {"id", "pk", "primary_key"},
+                        "is_foreign_key": cname.lower().endswith("_id") and cname.lower() != "id",
                     }
                 )
-
             enhanced_schema[table_name] = {
                 "name": table_name,
                 "row_count": table_info.get("row_count", 0),
@@ -227,20 +380,18 @@ class AIEngine:
                     table_name, enhanced_cols, table_rels
                 ),
             }
-
         return enhanced_schema
 
     def _infer_semantic_type(
-        self, column_name: str, sql_type: str, sample_data: List[Dict[str, Any]]
+        self, column_name: str, sql_type: str, sample_data: list[dict[str, Any]]
     ) -> str:
         low = column_name.lower()
         t_up = (sql_type or "").upper()
-
         if any(dt in t_up for dt in _DATE_TYPES) or any(
             k in low for k in ("date", "time", "created", "updated", "timestamp", "year")
         ):
             return "datetime"
-        if low in ("id", "pk") or low.endswith("_id") or low.endswith("_key") or low.endswith("_code"):
+        if low in {"id", "pk"} or low.endswith("_id") or low.endswith("_key") or low.endswith("_code"):
             return "identifier"
         if "email" in low or "mail" in low:
             return "email"
@@ -249,44 +400,33 @@ class AIEngine:
         if any(k in low for k in ("address", "street", "city", "country", "zip", "postal", "region")):
             return "address"
         if any(nt in t_up for nt in _NUMERIC_TYPES) or any(
-            k in low for k in ("amount", "price", "cost", "salary", "revenue", "total", "qty", "quantity", "score", "age", "rate")
+            k in low for k in ("amount", "price", "cost", "salary", "revenue", "total", "qty", "quantity", "score", "age", "rate", "confidence")
         ):
             return "numeric"
         if any(k in low for k in ("status", "type", "category", "department", "dept", "state", "class", "tier", "grade", "group")):
             return "categorical"
-        if any(k in low for k in ("name", "title", "label", "description", "notes", "comment")):
+        if any(k in low for k in ("name", "title", "label", "description", "notes", "comment", "message")):
             return "text"
-        # Peek at sample values
         vals = [row.get(column_name) for row in sample_data if row.get(column_name) is not None]
         if vals and all(isinstance(v, bool) for v in vals):
             return "categorical"
         return "general"
 
-    def _generate_column_description(self, column_name: str) -> str:
-        parts = column_name.replace("_", " ").replace("-", " ").split()
-        return " ".join(p.capitalize() for p in parts)
-
-    def _is_likely_primary_key(self, column_name: str) -> bool:
-        low = column_name.lower()
-        return low in {"id", "pk", "primary_key"}
-
-    def _is_likely_foreign_key(self, column_name: str) -> bool:
-        low = column_name.lower()
-        return low.endswith("_id") and low != "id"
+    def _generate_description(self, column_name: str) -> str:
+        return " ".join(p.capitalize() for p in re.split(r"[_-]+", column_name) if p)
 
     def _generate_suggested_queries(
         self,
         table_name: str,
-        columns: List[Dict[str, Any]],
-        relationships: List[Dict[str, Any]],
-    ) -> List[str]:
+        columns: list[dict[str, Any]],
+        relationships: list[dict[str, Any]],
+    ) -> list[str]:
         suggestions = [
             f"Show all rows from {table_name}",
             f"How many rows are in {table_name}?",
         ]
         num_cols = [c for c in columns if c["semantic_type"] == "numeric"]
         cat_cols = [c for c in columns if c["semantic_type"] == "categorical"]
-
         if num_cols:
             col_label = num_cols[0]["description"].lower()
             suggestions.append(f"What is the average {col_label} in {table_name}?")
@@ -306,13 +446,10 @@ class AIEngine:
             )
         return suggestions[:6]
 
-    # ------------------------------------------------------------------
-    # Schema context builder (shared by Ollama, T5, and debugging)
-    # ------------------------------------------------------------------
     def _prepare_schema_context(
-        self, schema: Dict[str, Any], relationships: Optional[List[Dict[str, Any]]] = None
+        self, schema: dict[str, Any], relationships: list[dict[str, Any]] | None = None
     ) -> str:
-        lines: List[str] = []
+        lines: list[str] = []
         for table_name, table_info in schema.items():
             cols_desc = ", ".join(
                 f"{col['name']} {col['type']}" for col in table_info.get("columns", [])
@@ -326,51 +463,38 @@ class AIEngine:
         if relationships:
             rel_lines = [
                 f"{r['left_table']}.{r['left_column']} = {r['right_table']}.{r['right_column']}"
-                for r in relationships[:6]
+                for r in relationships[:8]
             ]
             lines.append("RELATIONSHIPS: " + "; ".join(rel_lines))
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
-    # Public NL2SQL entry point with DuckDB validation & retry
+    # NL2SQL Entry Point (Configured Provider + EXPLAIN Retry + Rules Fallback)
     # ------------------------------------------------------------------
     def generate_sql_detailed(
         self,
-        schema: Dict[str, Any],
+        schema: dict[str, Any],
         natural_language_query: str,
-        relationships: Optional[List[Dict[str, Any]]] = None,
-        connection: Optional[duckdb.DuckDBPyConnection] = None,
-        validator: Optional[Callable[[str], Tuple[bool, Optional[str]]]] = None,
+        relationships: list[dict[str, Any]] | None = None,
+        connection: duckdb.DuckDBPyConnection | None = None,
+        validator: Callable[[str], tuple[bool, str | None]] | None = None,
     ) -> GenerationResult:
         if not schema:
             raise ValueError("No data loaded. Please upload a CSV or Excel file first.")
 
         relationships = relationships or []
-        warnings: List[str] = []
+        warnings: list[str] = []
 
-        # 1. Try Ollama with schema-aware prompt + DuckDB validation retry
-        if self.ollama_available:
-            res = self._try_ollama_with_retry(
+        if self.config.provider != "rules" and self.config.base_url and self.config.model:
+            llm_res = self._try_llm_with_retry(
                 schema, natural_language_query, relationships, validator
             )
-            if res is not None:
-                return res
-            warnings.append("Local Ollama query failed validation; fell back to DuckDB rule engine.")
+            if llm_res is not None:
+                return llm_res
+            warnings.append(
+                f"Provider '{self.config.provider}' ({self.config.model}) failed or returned invalid SQL; fell back to built-in DuckDB rules."
+            )
 
-        # 2. Try local T5 seq2seq model WITH schema context
-        if self.model_loaded:
-            ai_sql = self._ai_nl2sql_t5(schema, natural_language_query, relationships)
-            if ai_sql:
-                if validator is None or validator(ai_sql)[0]:
-                    return GenerationResult(
-                        sql=ai_sql,
-                        provider="t5",
-                        explanation="Generated by local T5 model using full schema context.",
-                        warnings=warnings,
-                    )
-                warnings.append("Local T5 SQL failed DuckDB validation; fell back to rule engine.")
-
-        # 3. Upgraded deterministic schema-aware DuckDB rule engine
         rule_sql, explanation = self._rule_based_nl2sql(
             schema, natural_language_query, relationships, connection
         )
@@ -389,41 +513,80 @@ class AIEngine:
             warnings=warnings,
         )
 
-    def generate_sql(
-        self,
-        schema: Dict[str, Any],
-        natural_language_query: str,
-        relationships: Optional[List[Dict[str, Any]]] = None,
-    ) -> str:
-        return self.generate_sql_detailed(schema, natural_language_query, relationships).sql
+    def _call_provider(self, prompt: str) -> str:
+        cfg = self.config
+        headers = _auth_headers(cfg.api_key)
 
-    # ------------------------------------------------------------------
-    # Provider 1: Ollama (with 1-shot DuckDB self-repair retry)
-    # ------------------------------------------------------------------
-    def _try_ollama_with_retry(
+        if cfg.provider == "ollama":
+            url = f"{cfg.base_url.rstrip('/')}/api/generate"
+            resp = requests.post(
+                url,
+                headers=headers,
+                json={
+                    "model": cfg.model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": {"temperature": cfg.temperature, "num_predict": 320},
+                },
+                timeout=cfg.timeout_s,
+            )
+            resp.raise_for_status()
+            return str(resp.json().get("response", ""))
+
+        # llama.cpp, vLLM, and any OpenAI-compatible server
+        v1_url = _normalize_openai_v1_url(cfg.base_url)
+        url = f"{v1_url}/chat/completions"
+        resp = requests.post(
+            url,
+            headers=headers,
+            json={
+                "model": cfg.model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a DuckDB SQL expert. Output ONLY a single valid read-only "
+                            "DuckDB SELECT/WITH query with double-quoted identifiers. No explanation."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": cfg.temperature,
+                "max_tokens": 320,
+            },
+            timeout=cfg.timeout_s,
+        )
+        resp.raise_for_status()
+        choices = resp.json().get("choices", [])
+        if not choices:
+            return ""
+        return str(choices[0].get("message", {}).get("content", ""))
+
+    def _try_llm_with_retry(
         self,
-        schema: Dict[str, Any],
+        schema: dict[str, Any],
         question: str,
-        relationships: List[Dict[str, Any]],
-        validator: Optional[Callable[[str], Tuple[bool, Optional[str]]]],
-    ) -> Optional[GenerationResult]:
+        relationships: list[dict[str, Any]],
+        validator: Callable[[str], tuple[bool, str | None]] | None,
+    ) -> GenerationResult | None:
         schema_ctx = self._prepare_schema_context(schema, relationships)
-        last_error: Optional[str] = None
-        last_sql: Optional[str] = None
+        last_sql: str | None = None
+        last_error: str | None = None
+        provider_tag = f"{self.config.provider}:{self.config.model}"
 
         for attempt in range(2):
             if attempt == 0:
                 prompt = (
-                    "You are a DuckDB SQL expert. Given the schema below, write a single read-only "
-                    "DuckDB SQL SELECT query answering the question. Use double quotes around table "
-                    "and column identifiers. Return ONLY the SQL query.\n\n"
+                    "Given this DuckDB schema, write a single read-only DuckDB SELECT query "
+                    "answering the question. Double-quote all table and column names. "
+                    "Return ONLY the SQL query.\n\n"
                     f"SCHEMA:\n{schema_ctx}\n\n"
                     f"QUESTION: {question}\nSQL:"
                 )
             else:
                 prompt = (
-                    "The previous DuckDB SQL query failed validation. Fix it and return ONLY a single "
-                    "valid read-only DuckDB SQL SELECT query.\n\n"
+                    "The previous DuckDB SQL query failed validation. Fix it and return ONLY a "
+                    "single valid read-only DuckDB SELECT query.\n\n"
                     f"SCHEMA:\n{schema_ctx}\n\n"
                     f"QUESTION: {question}\n"
                     f"PREVIOUS SQL: {last_sql}\n"
@@ -431,98 +594,41 @@ class AIEngine:
                 )
 
             try:
-                resp = requests.post(
-                    f"{self.ollama_url}/api/generate",
-                    json={
-                        "model": self.ollama_model,
-                        "prompt": prompt,
-                        "stream": False,
-                        "options": {"temperature": 0.0, "num_predict": 256},
-                    },
-                    timeout=30,
-                )
-                if resp.status_code != 200:
-                    return None
-                raw = resp.json().get("response", "")
+                raw = self._call_provider(prompt)
                 sql = _extract_sql_from_text(raw)
                 if not sql:
                     return None
                 if validator is None:
                     return GenerationResult(
                         sql=sql,
-                        provider=f"ollama:{self.ollama_model}",
-                        explanation=f"Generated by local Ollama ({self.ollama_model}).",
+                        provider=provider_tag,
+                        explanation=f"Generated by {provider_tag}.",
                         warnings=[],
                     )
                 ok, err = validator(sql)
                 if ok:
                     note = (
-                        f"Generated by Ollama ({self.ollama_model}) and repaired on retry."
+                        f"Generated by {provider_tag} (repaired on DuckDB validation retry)."
                         if attempt > 0
-                        else f"Generated by local Ollama ({self.ollama_model})."
+                        else f"Generated by {provider_tag}."
                     )
                     return GenerationResult(
                         sql=sql,
-                        provider=f"ollama:{self.ollama_model}",
+                        provider=provider_tag,
                         explanation=note,
                         warnings=[],
                     )
                 last_sql, last_error = sql, err
-            except Exception as e:
-                logger.warning("Ollama generation error: %s", e)
+            except Exception as exc:
+                logger.warning("LLM provider %s failed: %s", provider_tag, exc)
                 return None
 
         return None
 
     # ------------------------------------------------------------------
-    # Provider 2: Local T5 (now WITH real schema context)
+    # Built-in Zero-Dependency Schema-Aware DuckDB Rule Engine
     # ------------------------------------------------------------------
-    def _ai_nl2sql_t5(
-        self,
-        schema: Dict[str, Any],
-        question: str,
-        relationships: List[Dict[str, Any]],
-    ) -> Optional[str]:
-        if not self.model_loaded or self.tokenizer is None or self.model is None:
-            return None
-        try:
-            import torch
-
-            ctx = self._prepare_schema_context(schema, relationships)
-            prompt = f"translate to DuckDB SQL: {question} | schema: {ctx}"
-            inputs = self.tokenizer(
-                prompt,
-                return_tensors="pt",
-                max_length=512,
-                truncation=True,
-                padding=True,
-            ).to(self.device)
-            with torch.no_grad():
-                outputs = self.model.generate(
-                    **inputs,
-                    max_length=160,
-                    num_beams=3,
-                    early_stopping=True,
-                    do_sample=False,
-                )
-            sql = _extract_sql_from_text(
-                self.tokenizer.decode(outputs[0], skip_special_tokens=True)
-            )
-            if sql and "SELECT" in sql.upper():
-                if "LIMIT" not in sql.upper() and "COUNT(" not in sql.upper():
-                    sql += " LIMIT 100"
-                return sql
-        except Exception as e:
-            logger.warning("T5 SQL generation failed: %s", e)
-        return None
-
-    # ------------------------------------------------------------------
-    # Provider 3: Upgraded Schema-Aware Multi-Table DuckDB Rule Engine
-    # ------------------------------------------------------------------
-    def _select_target_table(
-        self, schema: Dict[str, Any], query_lower: str
-    ) -> str:
-        """Pick the table whose name and columns best match the question."""
+    def _select_target_table(self, schema: dict[str, Any], query_lower: str) -> str:
         best_table = next(iter(schema.keys()))
         best_score = -1
         q_tokens = set(re.findall(r"[a-z0-9_]+", query_lower)) - _STOPWORDS
@@ -548,56 +654,51 @@ class AIEngine:
 
     def _find_join_request(
         self,
-        schema: Dict[str, Any],
+        schema: dict[str, Any],
         query_lower: str,
-        relationships: List[Dict[str, Any]],
-    ) -> Optional[Dict[str, Any]]:
+        relationships: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
         if len(schema) < 2 or not relationships:
             return None
-        mentioned_tables = [
+        mentioned = [
             t for t in schema.keys()
             if t.lower() in query_lower or t.lower().rstrip("s") in query_lower
         ]
-        wants_join = "join" in query_lower or "combine" in query_lower or "across" in query_lower
-        if len(mentioned_tables) >= 2 or wants_join:
+        wants_join = any(w in query_lower for w in ("join", "combine", "across"))
+        if len(mentioned) >= 2 or wants_join:
             for rel in relationships:
-                if (
-                    rel["left_table"] in mentioned_tables
-                    and rel["right_table"] in mentioned_tables
-                ):
+                if rel["left_table"] in mentioned and rel["right_table"] in mentioned:
                     return rel
             if wants_join:
                 return relationships[0]
         return None
 
-    def _is_numeric_col(self, col: Dict[str, Any]) -> bool:
+    def _is_numeric_col(self, col: dict[str, Any]) -> bool:
         return any(nt in (col.get("type") or "").upper() for nt in _NUMERIC_TYPES)
 
-    def _is_date_col(self, col: Dict[str, Any]) -> bool:
+    def _is_date_col(self, col: dict[str, Any]) -> bool:
         t_up = (col.get("type") or "").upper()
         n_low = col["name"].lower()
         return any(dt in t_up for dt in _DATE_TYPES) or "date" in n_low or "time" in n_low
 
-    def _is_text_col(self, col: Dict[str, Any]) -> bool:
+    def _is_text_col(self, col: dict[str, Any]) -> bool:
         t_up = (col.get("type") or "").upper()
         return any(k in t_up for k in ("CHAR", "TEXT", "STRING"))
 
-    def _match_columns(self, table_info: Dict[str, Any], query_lower: str) -> List[Dict[str, Any]]:
+    def _match_columns(self, table_info: dict[str, Any], query_lower: str) -> list[dict[str, Any]]:
         q_tokens = set(re.findall(r"[a-z0-9]+", query_lower)) - _STOPWORDS
-        scored: List[Tuple[int, Dict[str, Any]]] = []
+        scored: list[tuple[int, dict[str, Any]]] = []
         for col in table_info.get("columns", []):
-            name = col["name"]
-            low = name.lower()
+            low = col["name"].lower()
             spaced = low.replace("_", " ")
             score = 0
             if spaced in query_lower or low in query_lower:
                 score += 10
             c_tokens = set(re.findall(r"[a-z0-9]+", low))
             score += 3 * len(q_tokens & c_tokens)
-            # Semantic synonyms
-            if any(w in q_tokens for w in ("pay", "paid", "compensation", "wage", "income")) and "salary" in low:
+            if any(w in q_tokens for w in ("pay", "paid", "compensation", "wage")) and "salary" in low:
                 score += 4
-            if any(w in q_tokens for w in ("cost", "spend", "spent", "price", "revenue", "sales", "amount")) and any(
+            if any(w in q_tokens for w in ("cost", "spend", "price", "revenue", "sales", "amount")) and any(
                 k in low for k in ("cost", "price", "revenue", "sales", "amount", "total")
             ):
                 score += 3
@@ -609,23 +710,15 @@ class AIEngine:
     def _extract_where_clauses(
         self,
         table_name: str,
-        table_info: Dict[str, Any],
+        table_info: dict[str, Any],
         query: str,
-        connection: Optional[duckdb.DuckDBPyConnection],
-    ) -> List[str]:
-        clauses: List[str] = []
+        connection: duckdb.DuckDBPyConnection | None,
+    ) -> list[str]:
+        clauses: list[str] = []
         q_low = query.lower()
         cols = table_info.get("columns", [])
 
-        # 1. Numeric comparisons: e.g. "salary > 50000", "age >= 30", "above 1000"
-        comp_patterns = [
-            (r"([a-z_][a-z0-9_]*)\s*(>=|<=|!=|>|<|=)\s*(-?\d+(?:\.\d+)?)", None),
-            (r"(?:greater than|more than|above|over|exceeds?)\s*(-?\d+(?:\.\d+)?)", ">"),
-            (r"(?:less than|fewer than|below|under)\s*(-?\d+(?:\.\d+)?)", "<"),
-            (r"(?:at least)\s*(-?\d+(?:\.\d+)?)", ">="),
-            (r"(?:at most)\s*(-?\d+(?:\.\d+)?)", "<="),
-        ]
-        m = re.search(comp_patterns[0][0], q_low)
+        m = re.search(r"([a-z_][a-z0-9_]*)\s*(>=|<=|!=|>|<|=)\s*(-?\d+(?:\.\d+)?)", q_low)
         if m:
             raw_col, op, val = m.group(1), m.group(2), m.group(3)
             matched = next((c for c in cols if raw_col in c["name"].lower() and self._is_numeric_col(c)), None)
@@ -635,23 +728,23 @@ class AIEngine:
             num_cols = [c for c in self._match_columns(table_info, q_low) if self._is_numeric_col(c)]
             if not num_cols:
                 num_cols = [c for c in cols if self._is_numeric_col(c)]
-            for pat, op in comp_patterns[1:]:
+            for pat, op in (
+                (r"(?:greater than|more than|above|over|exceeds?)\s*(-?\d+(?:\.\d+)?)", ">"),
+                (r"(?:less than|fewer than|below|under)\s*(-?\d+(?:\.\d+)?)", "<"),
+                (r"(?:at least)\s*(-?\d+(?:\.\d+)?)", ">="),
+                (r"(?:at most)\s*(-?\d+(?:\.\d+)?)", "<="),
+            ):
                 m2 = re.search(pat, q_low)
                 if m2 and num_cols:
-                    val = m2.group(1)
-                    clauses.append(f"{_quote_ident(num_cols[0]['name'])} {op} {val}")
+                    clauses.append(f"{_quote_ident(num_cols[0]['name'])} {op} {m2.group(1)}")
                     break
 
-        # 2. Between X and Y
         bm = re.search(r"between\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)", q_low)
         if bm:
             num_cols = [c for c in self._match_columns(table_info, q_low) if self._is_numeric_col(c)]
             if num_cols:
-                clauses.append(
-                    f"{_quote_ident(num_cols[0]['name'])} BETWEEN {bm.group(1)} AND {bm.group(2)}"
-                )
+                clauses.append(f"{_quote_ident(num_cols[0]['name'])} BETWEEN {bm.group(1)} AND {bm.group(2)}")
 
-        # 3. Date / Year filters: "after 2021", "before 2024", "in 2023"
         date_cols = [c for c in cols if self._is_date_col(c)]
         if date_cols:
             dc = _quote_ident(date_cols[0]["name"])
@@ -662,26 +755,19 @@ class AIEngine:
             elif ym := re.search(r"\bin\s+(20\d{2}|19\d{2})\b", q_low):
                 clauses.append(f"YEAR(TRY_CAST({dc} AS DATE)) = {ym.group(1)}")
 
-        # 4. Data-grounded categorical value matching (no hardcoded values!)
         if connection is not None and not clauses:
             q_table = _quote_ident(table_name)
-            text_cols = [c for c in cols if self._is_text_col(c)]
-            for col in text_cols[:6]:
-                cname = col["name"]
-                qc = _quote_ident(cname)
+            for col in [c for c in cols if self._is_text_col(c)][:6]:
+                qc = _quote_ident(col["name"])
                 try:
                     rows = connection.execute(
-                        f"SELECT DISTINCT {qc} FROM {q_table} "
-                        f"WHERE {qc} IS NOT NULL LIMIT 30"
+                        f"SELECT DISTINCT {qc} FROM {q_table} WHERE {qc} IS NOT NULL LIMIT 30"
                     ).fetchall()
                 except Exception:
                     continue
                 for (val,) in rows:
                     sval = str(val).strip()
-                    if len(sval) < 2 or len(sval) > 40:
-                        continue
-                    # Match whole word/phrase inside user's question
-                    if re.search(rf"\b{re.escape(sval.lower())}\b", q_low):
+                    if 2 <= len(sval) <= 40 and re.search(rf"\b{re.escape(sval.lower())}\b", q_low):
                         safe_val = sval.replace("'", "''")
                         clauses.append(f"LOWER({qc}) = LOWER('{safe_val}')")
                         break
@@ -692,14 +778,13 @@ class AIEngine:
 
     def _rule_based_nl2sql(
         self,
-        schema: Dict[str, Any],
+        schema: dict[str, Any],
         query: str,
-        relationships: List[Dict[str, Any]],
-        connection: Optional[duckdb.DuckDBPyConnection],
-    ) -> Tuple[str, str]:
+        relationships: list[dict[str, Any]],
+        connection: duckdb.DuckDBPyConnection | None,
+    ) -> tuple[str, str]:
         q_low = query.lower().strip()
 
-        # Multi-table JOIN check
         rel = self._find_join_request(schema, q_low, relationships)
         if rel:
             lt, lc = rel["left_table"], rel["left_column"]
@@ -731,28 +816,23 @@ class AIEngine:
         where_clauses = self._extract_where_clauses(table_name, tinfo, query, connection)
         where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-        # Check aggregation intent
-        agg_fn = None
-        agg_label = None
+        agg_fn, agg_label = None, None
         if any(w in q_low for w in ("average", "avg", "mean")):
             agg_fn, agg_label = "AVG", "avg"
-        elif any(w in q_low for w in ("median",)):
+        elif "median" in q_low:
             agg_fn, agg_label = "MEDIAN", "median"
         elif any(w in q_low for w in ("sum", "total")):
             agg_fn, agg_label = "SUM", "total"
         elif any(w in q_low for w in ("count", "how many", "number of")):
             agg_fn, agg_label = "COUNT", "count"
 
-        # Group-by detection: "by <col>", "per <col>", "grouped by <col>"
         group_col = None
         gm = re.search(r"\b(?:grouped by|group by|by|per)\s+([a-z0-9_ ]+)", q_low)
         if gm:
-            after_by = gm.group(1).strip()
-            group_candidates = self._match_columns(tinfo, after_by)
-            if group_candidates:
-                group_col = group_candidates[0]
+            gc = self._match_columns(tinfo, gm.group(1).strip())
+            if gc:
+                group_col = gc[0]
 
-        # DISTINCT / unique list
         if any(w in q_low for w in ("distinct", "unique")) and matched:
             mc = _quote_ident(matched[0]["name"])
             return (
@@ -760,7 +840,6 @@ class AIEngine:
                 f"Listed distinct values of {matched[0]['name']} from {table_name}.",
             )
 
-        # Top / Bottom N
         tm = re.search(r"\b(top|bottom|highest|lowest|largest|smallest)\s*(\d+)?\b", q_low)
         if tm and not agg_fn:
             keyword = tm.group(1)
@@ -775,7 +854,6 @@ class AIEngine:
                     f"Returned {keyword} {limit_n} rows ordered by {target_num['name']} ({direction}).",
                 )
 
-        # Grouped aggregation
         if agg_fn and (group_col or "group by" in q_low or "grouped by" in q_low):
             gcol = group_col or (cat_matched[0] if cat_matched else (all_cat[0] if all_cat else None))
             if gcol:
@@ -796,7 +874,6 @@ class AIEngine:
                         f"Calculated {agg_fn}({target_num['name']}) grouped by {gcol['name']}.",
                     )
 
-        # Scalar aggregations
         if agg_fn == "COUNT":
             return (
                 f"SELECT COUNT(*) AS row_count FROM {q_table}{where_sql}",
@@ -812,10 +889,8 @@ class AIEngine:
                     f"Computed {agg_fn}({target_num['name']}) on {table_name}.",
                 )
 
-        # Min / Max scalar vs row
         if any(w in q_low for w in ("maximum", "max", "minimum", "min")):
-            is_min = any(w in q_low for w in ("minimum", "min"))
-            fn = "MIN" if is_min else "MAX"
+            fn = "MIN" if any(w in q_low for w in ("minimum", "min")) else "MAX"
             target_num = numeric_matched[0] if numeric_matched else (all_numeric[0] if all_numeric else None)
             if target_num:
                 qn = _quote_ident(target_num["name"])
@@ -824,7 +899,6 @@ class AIEngine:
                     f"Computed {fn}({target_num['name']}) on {table_name}.",
                 )
 
-        # Explicit column projection (if specific columns were requested without wildcard words)
         if matched and not where_clauses and not any(w in q_low for w in ("show all", "all rows", "everything", "preview")):
             proj = ", ".join(_quote_ident(c["name"]) for c in matched[:6])
             return (
@@ -832,7 +906,6 @@ class AIEngine:
                 f"Selected matching column(s) from {table_name}.",
             )
 
-        # Filtered preview or default table preview
         if where_clauses:
             return (
                 f"SELECT * FROM {q_table}{where_sql} LIMIT 100",

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dataquery-ai"
+version = "0.3.0"
+description = "Privacy-first Flask + DuckDB local analytics with configurable AI providers (Ollama, llama.cpp, vLLM, OpenAI-compatible)"
+authors = [{ name = "Rokala Krishna" }]
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "flask>=3.0.0",
+    "duckdb>=0.10.0",
+    "pandas>=2.1.0",
+    "openpyxl>=3.1.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.4.0",
+]
+
+[tool.setuptools]
+py-modules = ["app", "data_manager", "ai_engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

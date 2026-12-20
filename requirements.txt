@@ -1,0 +1,7 @@
+# Core runtime dependencies (single source of truth: pyproject.toml)
+# Recommended: uv sync --extra dev
+flask>=3.0.0
+duckdb>=0.10.0
+pandas>=2.1.0
+openpyxl>=3.1.0
+requests>=2.31.0
