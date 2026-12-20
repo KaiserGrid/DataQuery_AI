@@ -1,8 +1,8 @@
 # Dependencies
 node_modules/
 frontend/node_modules/
-backend/__pycache__/
-backend/*.pyc
+__pycache__/
+*.pyc
 backend/.pytest_cache/
 
 # Build outputs
@@ -60,6 +60,7 @@ yarn.lock
 test_*.py
 *_test.py
 debug_*.py
+!backend/tests/test_*.py
 
 # AI Model files and directories
 local_*/

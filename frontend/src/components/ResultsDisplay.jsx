@@ -1,230 +1,298 @@
 import React, { useState, useMemo } from 'react'
-import { Download, BarChart3, Table, Eye, EyeOff } from 'lucide-react'
+import Plot from 'react-plotly.js'
+import { Download, BarChart3, Table, Eye, EyeOff, FileJson } from 'lucide-react'
+import { useAppStore } from '../store/appStore'
 
 const ResultsDisplay = ({ data }) => {
-  const [viewMode, setViewMode] = useState('table') // 'table' or 'chart'
+  const { theme } = useAppStore()
+  const [viewMode, setViewMode] = useState('table') // 'table' | 'chart'
+  const [chartType, setChartType] = useState('bar') // 'bar' | 'line' | 'scatter' | 'pie'
   const [showAllRows, setShowAllRows] = useState(false)
-  
-  if (!data || data.length === 0) {
+  const [xAxis, setXAxis] = useState('')
+  const [yAxis, setYAxis] = useState('')
+
+  // Always call hooks unconditionally before any early return
+  const safeData = Array.isArray(data) ? data : []
+  const columns = useMemo(
+    () => (safeData.length > 0 ? Object.keys(safeData[0]) : []),
+    [safeData]
+  )
+
+  const numericColumns = useMemo(() => {
+    return columns.filter((col) =>
+      safeData.some((row) => {
+        const v = row[col]
+        return typeof v === 'number' && Number.isFinite(v)
+      })
+    )
+  }, [safeData, columns])
+
+  const isChartable = safeData.length >= 2 && numericColumns.length >= 1
+
+  const effectiveX = xAxis && columns.includes(xAxis) ? xAxis : columns[0] || ''
+  const effectiveY =
+    yAxis && numericColumns.includes(yAxis)
+      ? yAxis
+      : numericColumns.find((c) => c !== effectiveX) || numericColumns[0] || ''
+
+  const plotTrace = useMemo(() => {
+    if (!isChartable || !effectiveX || !effectiveY) return []
+    const slice = safeData.slice(0, 100)
+    const xs = slice.map((r) => (r[effectiveX] === null ? 'null' : String(r[effectiveX])))
+    const ys = slice.map((r) => {
+      const n = Number(r[effectiveY])
+      return Number.isFinite(n) ? n : 0
+    })
+
+    if (chartType === 'pie') {
+      return [
+        {
+          type: 'pie',
+          labels: xs,
+          values: ys.map((v) => Math.max(0, v)),
+          hole: 0.42,
+          marker: {
+            colors: ['#0A84FF', '#30D158', '#F59E0B', '#8B5CF6', '#38BDF8', '#F97316'],
+          },
+        },
+      ]
+    }
+
+    return [
+      {
+        type: chartType === 'scatter' ? 'scatter' : chartType,
+        mode: chartType === 'line' ? 'lines+markers' : chartType === 'scatter' ? 'markers' : undefined,
+        x: xs,
+        y: ys,
+        name: effectiveY,
+        marker: {
+          color: '#0A84FF',
+          size: chartType === 'scatter' ? 9 : undefined,
+        },
+        line: chartType === 'line' ? { color: '#38BDF8', width: 2.5 } : undefined,
+      },
+    ]
+  }, [isChartable, safeData, effectiveX, effectiveY, chartType])
+
+  if (safeData.length === 0) {
     return (
-      <div className="bg-gray-50 border border-gray-200 rounded-lg p-8 text-center">
-        <p className="text-gray-600">No data to display</p>
+      <div className="rounded-xl bg-white/5 border border-[var(--glass-border)] p-6 text-center text-sm text-[var(--text-secondary)]">
+        Query returned 0 rows.
       </div>
     )
   }
 
-  const columns = Object.keys(data[0])
-  const displayData = showAllRows ? data : data.slice(0, 10)
-  
-  // Detect if data is suitable for charting
-  const isChartable = useMemo(() => {
-    if (data.length < 2) return false
-    
-    // Check if we have at least one numeric column
-    const hasNumericColumn = columns.some(col => {
-      return data.some(row => {
-        const value = row[col]
-        return typeof value === 'number' || (!isNaN(parseFloat(value)) && isFinite(value))
-      })
-    })
-    
-    return hasNumericColumn && data.length <= 100 // Reasonable limit for charts
-  }, [data, columns])
+  const displayData = showAllRows ? safeData : safeData.slice(0, 12)
+  const isDark = theme !== 'light'
 
-  const downloadCSV = () => {
-    const csvContent = [
-      columns.join(','),
-      ...data.map(row => 
-        columns.map(col => {
-          const value = row[col]
-          // Escape commas and quotes in CSV
-          if (typeof value === 'string' && (value.includes(',') || value.includes('"'))) {
-            return `"${value.replace(/"/g, '""')}"`
-          }
-          return value
-        }).join(',')
-      )
-    ].join('\n')
-    
-    const blob = new Blob([csvContent], { type: 'text/csv' })
+  const downloadFile = (content, filename, mime) => {
+    const blob = new Blob([content], { type: mime })
     const url = window.URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `query_results_${new Date().toISOString().slice(0, 10)}.csv`
+    a.download = filename
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     window.URL.revokeObjectURL(url)
   }
 
-  const formatValue = (value) => {
-    if (value === null || value === undefined) {
-      return <span className="text-gray-400 italic">null</span>
+  const downloadCSV = () => {
+    const escapeCell = (v) => {
+      if (v === null || v === undefined) return ''
+      const s = String(v)
+      return s.includes(',') || s.includes('"') || s.includes('\n')
+        ? `"${s.replace(/"/g, '""')}"`
+        : s
     }
-    
-    if (typeof value === 'number') {
-      return value.toLocaleString()
-    }
-    
-    if (typeof value === 'string' && value.length > 50) {
-      return (
-        <span title={value}>
-          {value.substring(0, 47)}...
-        </span>
-      )
-    }
-    
-    return String(value)
+    const csv = [
+      columns.map(escapeCell).join(','),
+      ...safeData.map((row) => columns.map((c) => escapeCell(row[c])).join(',')),
+    ].join('\n')
+    downloadFile(csv, `dataquery_${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv')
   }
 
-  const renderTable = () => (
-    <div className="overflow-x-auto">
-      <table className="w-full">
-        <thead>
-          <tr className="bg-gray-50 border-b border-gray-200">
-            {columns.map(col => (
-              <th key={col} className="text-left py-3 px-4 font-medium text-gray-900">
-                {col}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {displayData.map((row, index) => (
-            <tr key={index} className="border-b border-gray-100 hover:bg-gray-50">
-              {columns.map(col => (
-                <td key={col} className="py-3 px-4 text-sm text-gray-700">
-                  {formatValue(row[col])}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      
-      {data.length > 10 && (
-        <div className="mt-4 text-center">
-          <button
-            onClick={() => setShowAllRows(!showAllRows)}
-            className="btn-secondary flex items-center space-x-2 mx-auto"
-          >
-            {showAllRows ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-            <span>
-              {showAllRows ? 'Show Less' : `Show All ${data.length} Rows`}
-            </span>
-          </button>
-        </div>
-      )}
-    </div>
-  )
-
-  const renderChart = () => {
-    // Simple bar chart for demonstration
-    // In production, you'd use a proper charting library like Plotly.js
-    const numericColumns = columns.filter(col => {
-      return data.some(row => {
-        const value = row[col]
-        return typeof value === 'number' || (!isNaN(parseFloat(value)) && isFinite(value))
-      })
-    })
-
-    if (numericColumns.length === 0) {
-      return (
-        <div className="text-center py-8">
-          <p className="text-gray-600">No numeric data available for charting</p>
-        </div>
-      )
-    }
-
-    // Simple visualization - just show the first numeric column
-    const chartColumn = numericColumns[0]
-    const chartData = data.slice(0, 20).map((row, index) => ({
-      label: row[columns[0]] || `Row ${index + 1}`,
-      value: parseFloat(row[chartColumn]) || 0
-    }))
-
-    const maxValue = Math.max(...chartData.map(d => d.value))
-
-    return (
-      <div className="space-y-4">
-        <h4 className="font-medium text-gray-900">
-          {chartColumn} by {columns[0]}
-        </h4>
-        <div className="space-y-2">
-          {chartData.map((item, index) => (
-            <div key={index} className="flex items-center space-x-3">
-              <div className="w-24 text-sm text-gray-600 truncate">
-                {item.label}
-              </div>
-              <div className="flex-1 bg-gray-200 rounded-full h-6 relative">
-                <div
-                  className="bg-primary-600 h-6 rounded-full flex items-center justify-end pr-2"
-                  style={{ width: `${(item.value / maxValue) * 100}%` }}
-                >
-                  <span className="text-xs text-white font-medium">
-                    {item.value.toLocaleString()}
-                  </span>
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-        {data.length > 20 && (
-          <p className="text-sm text-gray-600">
-            Showing first 20 rows. Switch to table view to see all data.
-          </p>
-        )}
-      </div>
+  const downloadJSON = () => {
+    downloadFile(
+      JSON.stringify(safeData, null, 2),
+      `dataquery_${new Date().toISOString().slice(0, 10)}.json`,
+      'application/json'
     )
   }
 
+  const formatValue = (value) => {
+    if (value === null || value === undefined) {
+      return <span className="text-[var(--text-muted)] italic">null</span>
+    }
+    if (typeof value === 'number') {
+      return value.toLocaleString()
+    }
+    const str = String(value)
+    if (str.length > 56) {
+      return <span title={str}>{str.slice(0, 53)}…</span>
+    }
+    return str
+  }
+
   return (
-    <div className="bg-white border border-gray-200 rounded-lg">
-      {/* Header */}
-      <div className="flex items-center justify-between p-4 border-b border-gray-200">
-        <div className="flex items-center space-x-4">
-          <h4 className="font-medium text-gray-900">
-            Results ({data.length} row{data.length !== 1 ? 's' : ''})
-          </h4>
-          
+    <div className="rounded-2xl glass-surface overflow-hidden">
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--glass-border)]">
+        <div className="flex items-center gap-3">
+          <span className="text-xs font-mono text-[var(--text-secondary)]">
+            {safeData.length.toLocaleString()} ROW{safeData.length !== 1 ? 'S' : ''} ·{' '}
+            {columns.length} COL{columns.length !== 1 ? 'S' : ''}
+          </span>
           {isChartable && (
-            <div className="flex items-center space-x-1 bg-gray-100 rounded-lg p-1">
+            <div className="flex items-center bg-white/5 border border-[var(--glass-border)] rounded-lg p-0.5">
               <button
                 onClick={() => setViewMode('table')}
-                className={`px-3 py-1 text-sm rounded ${
+                className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 transition ${
                   viewMode === 'table'
-                    ? 'bg-white text-gray-900 shadow-sm'
-                    : 'text-gray-600 hover:text-gray-900'
+                    ? 'bg-blue-500/20 text-[var(--accent)]'
+                    : 'text-[var(--text-secondary)]'
                 }`}
               >
-                <Table className="w-4 h-4" />
+                <Table className="w-3.5 h-3.5" /> Table
               </button>
               <button
                 onClick={() => setViewMode('chart')}
-                className={`px-3 py-1 text-sm rounded ${
+                className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1 transition ${
                   viewMode === 'chart'
-                    ? 'bg-white text-gray-900 shadow-sm'
-                    : 'text-gray-600 hover:text-gray-900'
+                    ? 'bg-blue-500/20 text-[var(--accent)]'
+                    : 'text-[var(--text-secondary)]'
                 }`}
               >
-                <BarChart3 className="w-4 h-4" />
+                <BarChart3 className="w-3.5 h-3.5" /> Chart
               </button>
             </div>
           )}
         </div>
-        
-        <button
-          onClick={downloadCSV}
-          className="btn-secondary flex items-center space-x-2"
-        >
-          <Download className="w-4 h-4" />
-          <span>Export CSV</span>
-        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={downloadCSV}
+            className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1"
+          >
+            <Download className="w-3.5 h-3.5" /> CSV
+          </button>
+          <button
+            onClick={downloadJSON}
+            className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1"
+          >
+            <FileJson className="w-3.5 h-3.5" /> JSON
+          </button>
+        </div>
       </div>
 
-      {/* Content */}
+      {/* Body */}
       <div className="p-4">
-        {viewMode === 'table' ? renderTable() : renderChart()}
+        {viewMode === 'table' || !isChartable ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-[var(--glass-border)] text-xs font-mono text-[var(--text-muted)]">
+                  {columns.map((col) => (
+                    <th key={col} className="text-left py-2 px-3 whitespace-nowrap">
+                      {col}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {displayData.map((row, idx) => (
+                  <tr
+                    key={idx}
+                    className="border-b border-[var(--glass-border)] last:border-b-0 hover:bg-white/5 transition"
+                  >
+                    {columns.map((col) => (
+                      <td
+                        key={col}
+                        className="py-2 px-3 text-[var(--text-primary)] whitespace-nowrap"
+                      >
+                        {formatValue(row[col])}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            {safeData.length > 12 && (
+              <div className="mt-3 text-center">
+                <button
+                  onClick={() => setShowAllRows(!showAllRows)}
+                  className="btn-secondary text-xs py-1.5 inline-flex items-center gap-1.5"
+                >
+                  {showAllRows ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  {showAllRows ? 'Show Less' : `Show All ${safeData.length} Rows`}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={chartType}
+                onChange={(e) => setChartType(e.target.value)}
+                className="input-field py-1 px-2 text-xs w-28"
+              >
+                <option value="bar">Bar</option>
+                <option value="line">Line</option>
+                <option value="scatter">Scatter</option>
+                <option value="pie">Pie</option>
+              </select>
+              <select
+                value={effectiveX}
+                onChange={(e) => setXAxis(e.target.value)}
+                className="input-field py-1 px-2 text-xs w-40"
+              >
+                {columns.map((c) => (
+                  <option key={c} value={c}>
+                    X: {c}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={effectiveY}
+                onChange={(e) => setYAxis(e.target.value)}
+                className="input-field py-1 px-2 text-xs w-40"
+              >
+                {numericColumns.map((c) => (
+                  <option key={c} value={c}>
+                    Y: {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="w-full rounded-xl overflow-hidden bg-black/15 border border-[var(--glass-border)]">
+              <Plot
+                data={plotTrace}
+                layout={{
+                  autosize: true,
+                  height: 320,
+                  margin: { t: 28, r: 24, b: 56, l: 56 },
+                  paper_bgcolor: 'rgba(0,0,0,0)',
+                  plot_bgcolor: 'rgba(0,0,0,0)',
+                  font: { color: isDark ? '#CBD5E1' : '#334155', size: 11 },
+                  xaxis: {
+                    gridcolor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)',
+                    automargin: true,
+                  },
+                  yaxis: {
+                    gridcolor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)',
+                    automargin: true,
+                  },
+                  showlegend: chartType === 'pie',
+                }}
+                config={{ responsive: true, displaylogo: false }}
+                style={{ width: '100%', height: '320px' }}
+              />
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )

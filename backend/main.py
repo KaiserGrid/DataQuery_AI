@@ -1,82 +1,69 @@
 """
 DataQuery AI Backend
-Main FastAPI application serving as the engine for the Electron desktop app.
+FastAPI engine powering the privacy-first Electron desktop app.
 """
 
-import os
+from __future__ import annotations
+
 import logging
+import os
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from typing import Dict, List, Any, Optional
+from typing import Any, Dict, List, Optional
+
 import uvicorn
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
-from data_manager import DataManager
 from ai_engine import AIEngine
+from data_manager import DataManager
 
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Global instances
 data_manager: Optional[DataManager] = None
 ai_engine: Optional[AIEngine] = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan manager"""
     global data_manager, ai_engine
-    
-    # Startup
     logger.info("Starting DataQuery AI Backend...")
-    
-    # Initialize storage directory
     storage_path = os.path.join(os.getcwd(), "sessions")
     os.makedirs(storage_path, exist_ok=True)
-    
-    # Initialize managers
+
     data_manager = DataManager(storage_path)
     ai_engine = AIEngine()
-    
-    logger.info("Backend initialized successfully")
+    logger.info("Backend initialized. Active NL2SQL provider: %s", ai_engine.get_status()["active_provider"])
     yield
-    
-    # Shutdown
     logger.info("Shutting down DataQuery AI Backend...")
     if data_manager:
         data_manager.cleanup_all_sessions()
 
 
-# Initialize FastAPI app
 app = FastAPI(
     title="DataQuery AI Backend",
-    description="Privacy-first data analysis engine",
-    version="0.1.0",
-    lifespan=lifespan
+    description="Privacy-first local DuckDB & NL2SQL data analysis engine",
+    version="0.2.0",
+    lifespan=lifespan,
 )
 
-# Configure CORS for Electron frontend
+# Strict CORS origins (never combine "*" with allow_credentials=True)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:3000",    # React dev server
-        "http://localhost:5173",    # Vite dev server
-        "http://127.0.0.1:3000",    # Alternative localhost
-        "http://127.0.0.1:5173",    # Alternative localhost
-        "file://",                  # Electron file protocol
-        "app://",                   # Electron app protocol
-        "*"                         # Allow all origins for development
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
     ],
+    allow_origin_regex=r"^(file|app)://.*$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
 
-# Pydantic models
 class SessionResponse(BaseModel):
     session_id: str
     message: str
@@ -85,12 +72,22 @@ class SessionResponse(BaseModel):
 class QueryRequest(BaseModel):
     session_id: str
     query: str
+    sql_override: Optional[str] = None
+
+
+class DirectSQLRequest(BaseModel):
+    sql: str
 
 
 class QueryResponse(BaseModel):
     success: bool
     data: Optional[List[Dict[str, Any]]] = None
+    columns: Optional[List[str]] = None
     sql_query: Optional[str] = None
+    provider: Optional[str] = None
+    explanation: Optional[str] = None
+    warnings: List[str] = []
+    execution_ms: Optional[float] = None
     error: Optional[str] = None
     row_count: Optional[int] = None
 
@@ -98,10 +95,14 @@ class QueryResponse(BaseModel):
 class SchemaResponse(BaseModel):
     success: bool
     data_schema: Optional[Dict[str, Any]] = None
+    relationships: List[Dict[str, Any]] = []
     error: Optional[str] = None
 
 
-# Dependency to get managers
+class SchemaOverrideRequest(BaseModel):
+    schema_overrides: Dict[str, Dict[str, Any]]
+
+
 def get_data_manager() -> DataManager:
     if data_manager is None:
         raise HTTPException(status_code=500, detail="Data manager not initialized")
@@ -114,98 +115,115 @@ def get_ai_engine() -> AIEngine:
     return ai_engine
 
 
-# API Endpoints
 @app.get("/health")
-async def health_check():
-    """Health check endpoint"""
-    return {"status": "ok", "message": "DataQuery AI Backend is running"}
-
-
-@app.options("/{path:path}")
-async def options_handler(path: str):
-    """Handle preflight OPTIONS requests"""
-    return {"message": "OK"}
-
-
-@app.get("/test-cors")
-async def test_cors():
-    """Test endpoint to verify CORS is working"""
+async def health_check(ai: AIEngine = Depends(get_ai_engine)):
     return {
-        "message": "CORS is working!",
-        "timestamp": "2025-01-27T10:00:00Z",
-        "backend_status": "running"
+        "status": "ok",
+        "version": "0.2.0",
+        "message": "DataQuery AI Backend is running",
+        "provider": ai.get_status()["active_provider"],
     }
+
+
+@app.get("/engine/status")
+async def engine_status(ai: AIEngine = Depends(get_ai_engine)):
+    return {"success": True, **ai.get_status()}
 
 
 @app.post("/sessions", response_model=SessionResponse)
 async def create_session(dm: DataManager = Depends(get_data_manager)):
-    """Create a new data analysis session"""
-    try:
-        session_id = dm.create_session()
-        logger.info(f"Created new session: {session_id}")
-        return SessionResponse(
-            session_id=session_id,
-            message="Session created successfully"
-        )
-    except Exception as e:
-        logger.error(f"Failed to create session: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to create session: {str(e)}")
+    session_id = dm.create_session()
+    return SessionResponse(session_id=session_id, message="Session created successfully")
 
 
 @app.post("/sessions/{session_id}/upload")
 async def upload_file(
     session_id: str,
     file: UploadFile = File(...),
-    dm: DataManager = Depends(get_data_manager)
+    replace: bool = Query(False),
+    dm: DataManager = Depends(get_data_manager),
 ):
-    """Upload and process a CSV or XLSX file"""
-    try:
-        # Validate file type
-        if not file.filename.lower().endswith(('.csv', '.xlsx', '.xls')):
-            raise HTTPException(
-                status_code=400,
-                detail="Only CSV and XLSX files are supported"
-            )
-        
-        # Load file into session
-        table_info = await dm.load_file(session_id, file)
-        logger.info(f"File uploaded to session {session_id}: {file.filename}")
-        
-        return {
-            "success": True,
-            "message": "File uploaded successfully",
-            "tables": table_info
-        }
-    except Exception as e:
-        logger.error(f"Failed to upload file: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to upload file: {str(e)}")
+    filename = file.filename or ""
+    if not filename.lower().endswith((".csv", ".xlsx", ".xls")):
+        raise HTTPException(
+            status_code=400, detail="Only CSV, XLSX, and XLS files are supported"
+        )
+    table_info = await dm.load_file(session_id, file, replace=replace)
+    return {
+        "success": True,
+        "message": "File uploaded and materialized into DuckDB",
+        "tables": table_info,
+    }
 
 
 @app.get("/sessions/{session_id}/schema", response_model=SchemaResponse)
 async def get_schema(
     session_id: str,
     dm: DataManager = Depends(get_data_manager),
-    ai: AIEngine = Depends(get_ai_engine)
+    ai: AIEngine = Depends(get_ai_engine),
 ):
-    """Get the inferred schema for the session's data"""
     try:
-        # Get basic schema from data manager
         basic_schema = dm.get_schema(session_id)
-        
-        # Enhance with AI inference
+        relationships = dm.detect_relationships(session_id, basic_schema)
+        overrides = dm.get_schema_overrides(session_id)
         connection = dm.get_connection(session_id)
-        enhanced_schema = ai.infer_schema(connection, basic_schema)
-        
+        enhanced = ai.infer_schema(connection, basic_schema, relationships, overrides)
         return SchemaResponse(
             success=True,
-            data_schema=enhanced_schema
+            data_schema=enhanced,
+            relationships=relationships,
         )
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Failed to get schema: {str(e)}")
-        return SchemaResponse(
-            success=False,
-            error=str(e)
+        logger.error("Failed to get schema: %s", e)
+        return SchemaResponse(success=False, error=str(e))
+
+
+@app.put("/sessions/{session_id}/schema")
+async def update_schema(
+    session_id: str,
+    request: SchemaOverrideRequest,
+    dm: DataManager = Depends(get_data_manager),
+):
+    dm.save_schema_overrides(session_id, request.schema_overrides)
+    return {"success": True, "message": "Schema metadata saved"}
+
+
+@app.delete("/sessions/{session_id}/tables/{table_name}")
+async def delete_table(
+    session_id: str,
+    table_name: str,
+    dm: DataManager = Depends(get_data_manager),
+):
+    dm.delete_table(session_id, table_name)
+    return {"success": True, "message": f"Table '{table_name}' deleted"}
+
+
+@app.post("/sessions/{session_id}/sql", response_model=QueryResponse)
+async def execute_sql_direct(
+    session_id: str,
+    request: DirectSQLRequest,
+    dm: DataManager = Depends(get_data_manager),
+):
+    try:
+        data, columns, elapsed_ms, safe_sql = dm.execute_query_detailed(
+            session_id, request.sql
         )
+        return QueryResponse(
+            success=True,
+            data=data,
+            columns=columns,
+            sql_query=safe_sql,
+            provider="direct-sql",
+            explanation="Executed directly against DuckDB (read-only).",
+            execution_ms=elapsed_ms,
+            row_count=len(data),
+        )
+    except HTTPException as e:
+        return QueryResponse(success=False, sql_query=request.sql, error=str(e.detail))
+    except Exception as e:
+        return QueryResponse(success=False, sql_query=request.sql, error=str(e))
 
 
 @app.post("/sessions/{session_id}/query", response_model=QueryResponse)
@@ -213,54 +231,64 @@ async def execute_query(
     session_id: str,
     request: QueryRequest,
     dm: DataManager = Depends(get_data_manager),
-    ai: AIEngine = Depends(get_ai_engine)
+    ai: AIEngine = Depends(get_ai_engine),
 ):
-    """Execute a natural language query against the session's data"""
     try:
-        # Get schema for context
+        if request.sql_override:
+            data, columns, elapsed_ms, safe_sql = dm.execute_query_detailed(
+                session_id, request.sql_override
+            )
+            return QueryResponse(
+                success=True,
+                data=data,
+                columns=columns,
+                sql_query=safe_sql,
+                provider="sql-edit",
+                explanation="Executed edited SQL directly against DuckDB (read-only).",
+                execution_ms=elapsed_ms,
+                row_count=len(data),
+            )
+
         schema = dm.get_schema(session_id)
-        
-        # Generate SQL from natural language
-        sql_query = ai.generate_sql(schema, request.query)
-        logger.info(f"Generated SQL: {sql_query}")
-        
-        # Execute the query
-        results = dm.execute_query(session_id, sql_query)
-        
+        relationships = dm.detect_relationships(session_id, schema)
+        connection = dm.get_connection(session_id)
+
+        gen = ai.generate_sql_detailed(
+            schema=schema,
+            natural_language_query=request.query,
+            relationships=relationships,
+            connection=connection,
+            validator=lambda sql: dm.explain_sql(session_id, sql),
+        )
+        data, columns, elapsed_ms, safe_sql = dm.execute_query_detailed(
+            session_id, gen.sql
+        )
         return QueryResponse(
             success=True,
-            data=results,
-            sql_query=sql_query,
-            row_count=len(results) if results else 0
+            data=data,
+            columns=columns,
+            sql_query=safe_sql,
+            provider=gen.provider,
+            explanation=gen.explanation,
+            warnings=gen.warnings,
+            execution_ms=elapsed_ms,
+            row_count=len(data),
         )
+    except HTTPException as e:
+        return QueryResponse(success=False, error=str(e.detail))
     except Exception as e:
-        logger.error(f"Failed to execute query: {str(e)}")
-        return QueryResponse(
-            success=False,
-            error=str(e)
-        )
+        logger.error("Failed to execute query: %s", e)
+        return QueryResponse(success=False, error=str(e))
 
 
 @app.delete("/sessions/{session_id}")
 async def delete_session(
     session_id: str,
-    dm: DataManager = Depends(get_data_manager)
+    dm: DataManager = Depends(get_data_manager),
 ):
-    """Delete a session and clean up its data"""
-    try:
-        dm.close_session(session_id)
-        logger.info(f"Session deleted: {session_id}")
-        return {"success": True, "message": "Session deleted successfully"}
-    except Exception as e:
-        logger.error(f"Failed to delete session: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete session: {str(e)}")
+    dm.close_session(session_id)
+    return {"success": True, "message": "Session deleted successfully"}
 
 
 if __name__ == "__main__":
-    uvicorn.run(
-        app,
-        host="127.0.0.1",
-        port=8000,
-        reload=False,
-        log_level="info"
-    )
+    uvicorn.run(app, host="127.0.0.1", port=8000, reload=False, log_level="info")

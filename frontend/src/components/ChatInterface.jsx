@@ -1,258 +1,300 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Send, User, Bot, AlertCircle, Database, Copy, Download } from 'lucide-react'
+import {
+  Send,
+  User,
+  Bot,
+  AlertCircle,
+  Database,
+  Copy,
+  Check,
+  Play,
+  Code2,
+} from 'lucide-react'
 import { useAppStore } from '../store/appStore'
 import { apiService } from '../services/api'
 import ResultsDisplay from './ResultsDisplay'
 
 const ChatInterface = () => {
-  const { 
-    currentSessionId, 
-    messages, 
-    addMessage, 
-    isLoading, 
+  const {
+    currentSessionId,
+    messages,
+    addMessage,
+    isLoading,
     setLoading,
-    schema
+    schema,
+    setCurrentView,
   } = useAppStore()
-  
+
   const [inputValue, setInputValue] = useState('')
+  const [copiedId, setCopiedId] = useState(null)
+  const [editingSqlId, setEditingSqlId] = useState(null)
+  const [draftSql, setDraftSql] = useState('')
   const messagesEndRef = useRef(null)
   const inputRef = useRef(null)
 
   useEffect(() => {
-    scrollToBottom()
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
   useEffect(() => {
-    // Focus input when component mounts
-    if (inputRef.current) {
-      inputRef.current.focus()
-    }
+    inputRef.current?.focus()
   }, [])
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }
-
-  const handleSubmit = async (e) => {
-    e.preventDefault()
-    if (!inputValue.trim() || isLoading || !currentSessionId) return
-
-    const userMessage = {
+  const runQuery = async (queryText, sqlOverride = null) => {
+    if (!currentSessionId || isLoading) return
+    addMessage({
       type: 'user',
-      content: inputValue.trim()
-    }
-
-    addMessage(userMessage)
-    setInputValue('')
+      content: sqlOverride ? `Run edited SQL` : queryText,
+    })
     setLoading(true)
-
     try {
-      const response = await apiService.executeQuery(currentSessionId, inputValue.trim())
-      
+      const response = await apiService.executeQuery(
+        currentSessionId,
+        queryText,
+        sqlOverride
+      )
       if (response.success) {
         addMessage({
           type: 'assistant',
-          content: 'Here are the results for your query:',
+          content: response.explanation || 'Here are your query results:',
           data: response.data,
           sqlQuery: response.sql_query,
-          rowCount: response.row_count
+          provider: response.provider,
+          warnings: response.warnings || [],
+          executionMs: response.execution_ms,
+          rowCount: response.row_count,
         })
       } else {
         addMessage({
           type: 'error',
-          content: response.error || 'Failed to execute query'
+          content: response.error || 'Failed to execute query',
+          sqlQuery: response.sql_query,
         })
       }
     } catch (error) {
-      console.error('Query failed:', error)
       addMessage({
         type: 'error',
-        content: error.response?.data?.detail || 'Failed to process your query'
+        content: error.response?.data?.detail || 'Failed to process your query',
       })
     } finally {
       setLoading(false)
     }
   }
 
-  const handleSuggestedQuery = (query) => {
-    setInputValue(query)
-    if (inputRef.current) {
-      inputRef.current.focus()
-    }
+  const handleSubmit = async (e) => {
+    e.preventDefault()
+    const trimmed = inputValue.trim()
+    if (!trimmed) return
+    setInputValue('')
+    await runQuery(trimmed)
   }
 
-  const copyToClipboard = (text) => {
+  const copySql = (id, text) => {
     navigator.clipboard.writeText(text)
+    setCopiedId(id)
+    setTimeout(() => setCopiedId(null), 1500)
   }
 
-  const getSuggestedQueries = () => {
-    if (!schema) return []
-    
-    const suggestions = []
-    Object.values(schema).forEach(table => {
-      if (table.suggested_queries) {
-        suggestions.push(...table.suggested_queries)
-      }
-    })
-    return suggestions.slice(0, 6) // Limit to 6 suggestions
-  }
+  const suggestedQueries = schema
+    ? Object.values(schema)
+        .flatMap((t) => t.suggested_queries || [])
+        .slice(0, 6)
+    : []
 
-  const renderMessage = (message) => {
-    switch (message.type) {
-      case 'user':
-        return (
-          <div className="flex items-start space-x-3">
-            <div className="w-8 h-8 bg-primary-600 rounded-full flex items-center justify-center">
-              <User className="w-4 h-4 text-white" />
-            </div>
-            <div className="flex-1 bg-primary-50 rounded-lg p-4">
-              <p className="text-gray-900">{message.content}</p>
-            </div>
-          </div>
-        )
-
-      case 'assistant':
-        return (
-          <div className="flex items-start space-x-3">
-            <div className="w-8 h-8 bg-gray-600 rounded-full flex items-center justify-center">
-              <Bot className="w-4 h-4 text-white" />
-            </div>
-            <div className="flex-1 space-y-3">
-              <div className="bg-gray-50 rounded-lg p-4">
-                <p className="text-gray-900 mb-3">{message.content}</p>
-                
-                {message.sqlQuery && (
-                  <div className="bg-gray-800 rounded-lg p-3 mb-3">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs text-gray-300 font-medium">Generated SQL</span>
-                      <button
-                        onClick={() => copyToClipboard(message.sqlQuery)}
-                        className="text-gray-400 hover:text-gray-200"
-                      >
-                        <Copy className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <code className="text-sm text-green-400 font-mono">
-                      {message.sqlQuery}
-                    </code>
-                  </div>
-                )}
-                
-                {message.rowCount !== undefined && (
-                  <p className="text-sm text-gray-600 mb-3">
-                    Found {message.rowCount} result{message.rowCount !== 1 ? 's' : ''}
-                  </p>
-                )}
-              </div>
-              
-              {message.data && (
-                <ResultsDisplay data={message.data} />
-              )}
-            </div>
-          </div>
-        )
-
-      case 'error':
-        return (
-          <div className="flex items-start space-x-3">
-            <div className="w-8 h-8 bg-red-500 rounded-full flex items-center justify-center">
-              <AlertCircle className="w-4 h-4 text-white" />
-            </div>
-            <div className="flex-1 bg-red-50 border border-red-200 rounded-lg p-4">
-              <p className="text-red-800">{message.content}</p>
-            </div>
-          </div>
-        )
-
-      default:
-        return null
-    }
-  }
-
-  if (!schema) {
+  if (!schema || Object.keys(schema).length === 0) {
     return (
       <div className="h-full flex items-center justify-center">
-        <div className="text-center">
-          <Database className="w-12 h-12 text-gray-400 mx-auto mb-4" />
-          <h3 className="text-lg font-semibold text-gray-900 mb-2">
-            No Data Loaded
-          </h3>
-          <p className="text-gray-600">
-            Please upload and configure your data first
+        <div className="card text-center space-y-3 max-w-sm">
+          <Database className="w-10 h-10 text-[var(--text-muted)] mx-auto" />
+          <h3 className="text-base font-semibold">No Data Loaded</h3>
+          <p className="text-sm text-[var(--text-secondary)]">
+            Upload a CSV or Excel file to start querying locally.
           </p>
+          <button onClick={() => setCurrentView('upload')} className="btn-primary text-sm">
+            Upload Data
+          </button>
         </div>
       </div>
     )
   }
 
-  const suggestedQueries = getSuggestedQueries()
-
   return (
     <div className="h-full flex flex-col">
-      {/* Header */}
-      <div className="bg-white border-b border-gray-200 px-6 py-4">
-        <h1 className="text-2xl font-bold text-gray-900">Query Your Data</h1>
-        <p className="text-gray-600 mt-1">
-          Ask questions about your data in natural language
+      <div className="glass-surface border-b border-[var(--glass-border)] px-6 py-4">
+        <h1 className="text-xl font-semibold tracking-tight">Query Your Data</h1>
+        <p className="text-sm text-[var(--text-secondary)] mt-0.5">
+          Ask in plain English or inspect, edit, and re-run DuckDB SQL directly
         </p>
       </div>
 
-      {/* Messages */}
       <div className="flex-1 overflow-auto p-6">
-        <div className="max-w-4xl mx-auto space-y-6">
-          
-          {/* Welcome Message */}
+        <div className="max-w-5xl mx-auto space-y-6">
           {messages.length === 0 && (
-            <div className="text-center py-8">
-              <Bot className="w-16 h-16 text-gray-400 mx-auto mb-4" />
-              <h3 className="text-lg font-semibold text-gray-900 mb-2">
-                Ready to analyze your data!
-              </h3>
-              <p className="text-gray-600 mb-6">
-                Ask me anything about your data. I'll convert your questions into SQL queries and show you the results.
-              </p>
-              
-              {/* Suggested Queries */}
+            <div className="card text-center py-10 space-y-5">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-blue-500/15 border border-blue-500/30 flex items-center justify-center">
+                <Bot className="w-7 h-7 text-[var(--accent)]" />
+              </div>
+              <div>
+                <h3 className="text-lg font-semibold">Ready to analyze locally</h3>
+                <p className="text-sm text-[var(--text-secondary)] mt-1">
+                  Loaded tables:{' '}
+                  <span className="font-mono text-[var(--text-primary)]">
+                    {Object.keys(schema).join(', ')}
+                  </span>
+                </p>
+              </div>
               {suggestedQueries.length > 0 && (
-                <div className="max-w-2xl mx-auto">
-                  <h4 className="text-sm font-medium text-gray-700 mb-3">
-                    Try these example queries:
-                  </h4>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {suggestedQueries.map((query, index) => (
-                      <button
-                        key={index}
-                        onClick={() => handleSuggestedQuery(query)}
-                        className="text-left p-3 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors"
-                      >
-                        <p className="text-sm text-blue-800">{query}</p>
-                      </button>
-                    ))}
-                  </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-w-2xl mx-auto pt-2">
+                  {suggestedQueries.map((q, i) => (
+                    <button
+                      key={i}
+                      onClick={() => {
+                        setInputValue(q)
+                        inputRef.current?.focus()
+                      }}
+                      className="text-left text-xs p-3 rounded-xl bg-white/5 hover:bg-blue-500/10 border border-[var(--glass-border)] hover:border-blue-500/40 transition"
+                    >
+                      {q}
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
           )}
 
-          {/* Message History */}
           {messages.map((message) => (
-            <div key={message.id}>
-              {renderMessage(message)}
+            <div key={message.id} className="flex items-start gap-3">
+              <div
+                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
+                  message.type === 'user'
+                    ? 'bg-blue-500/20 border-blue-500/40 text-[var(--accent)]'
+                    : message.type === 'error'
+                    ? 'bg-red-500/20 border-red-500/40 text-red-400'
+                    : 'bg-white/10 border-[var(--glass-border)] text-[var(--text-primary)]'
+                }`}
+              >
+                {message.type === 'user' ? (
+                  <User className="w-4 h-4" />
+                ) : message.type === 'error' ? (
+                  <AlertCircle className="w-4 h-4" />
+                ) : (
+                  <Bot className="w-4 h-4" />
+                )}
+              </div>
+
+              <div className="flex-1 min-w-0 space-y-3">
+                {message.type === 'user' && (
+                  <div className="rounded-2xl bg-blue-500/10 border border-blue-500/25 px-4 py-3 text-sm">
+                    {message.content}
+                  </div>
+                )}
+
+                {message.type === 'error' && (
+                  <div className="rounded-2xl bg-red-500/10 border border-red-500/30 px-4 py-3 text-sm text-red-300">
+                    {message.content}
+                  </div>
+                )}
+
+                {message.type === 'assistant' && (
+                  <>
+                    <div className="card p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-[var(--text-secondary)]">
+                          {message.content}
+                        </span>
+                        <div className="flex items-center gap-2 font-mono">
+                          {message.provider && (
+                            <span className="px-2 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/30 text-[var(--accent)]">
+                              {message.provider}
+                            </span>
+                          )}
+                          {message.executionMs !== undefined && (
+                            <span className="text-[var(--text-muted)]">
+                              {message.executionMs} ms
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {message.warnings?.length > 0 && (
+                        <div className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2">
+                          {message.warnings.join(' ')}
+                        </div>
+                      )}
+
+                      {message.sqlQuery && (
+                        <div className="rounded-xl bg-[#070b12] border border-white/10 p-3">
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                              <Code2 className="w-3.5 h-3.5" /> DuckDB SQL
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                onClick={() => {
+                                  if (editingSqlId === message.id) {
+                                    setEditingSqlId(null)
+                                  } else {
+                                    setEditingSqlId(message.id)
+                                    setDraftSql(message.sqlQuery)
+                                  }
+                                }}
+                                className="text-[11px] text-sky-400 hover:underline"
+                              >
+                                {editingSqlId === message.id ? 'Cancel' : 'Edit & Re-run'}
+                              </button>
+                              <button
+                                onClick={() => copySql(message.id, message.sqlQuery)}
+                                className="text-slate-400 hover:text-white"
+                                title="Copy SQL"
+                              >
+                                {copiedId === message.id ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {editingSqlId === message.id ? (
+                            <div className="space-y-2">
+                              <textarea
+                                value={draftSql}
+                                onChange={(e) => setDraftSql(e.target.value)}
+                                rows={3}
+                                className="w-full bg-black/40 border border-white/15 rounded-lg p-2 text-xs font-mono text-emerald-300 focus:outline-none focus:border-blue-500"
+                              />
+                              <button
+                                onClick={() => {
+                                  const sql = draftSql.trim()
+                                  setEditingSqlId(null)
+                                  if (sql) runQuery('Edited SQL', sql)
+                                }}
+                                className="btn-primary text-xs py-1.5 px-3 inline-flex items-center gap-1.5"
+                              >
+                                <Play className="w-3 h-3" /> Run SQL
+                              </button>
+                            </div>
+                          ) : (
+                            <code className="block text-xs text-emerald-300 font-mono whitespace-pre-wrap">
+                              {message.sqlQuery}
+                            </code>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {message.data && <ResultsDisplay data={message.data} />}
+                  </>
+                )}
+              </div>
             </div>
           ))}
 
-          {/* Loading Indicator */}
           {isLoading && (
-            <div className="flex items-start space-x-3">
-              <div className="w-8 h-8 bg-gray-600 rounded-full flex items-center justify-center">
-                <Bot className="w-4 h-4 text-white" />
-              </div>
-              <div className="flex-1 bg-gray-50 rounded-lg p-4">
-                <div className="flex items-center space-x-2">
-                  <div className="loading-spinner" />
-                  <span className="text-gray-600">Processing your query...</span>
-                </div>
-              </div>
+            <div className="flex items-center gap-3 text-sm text-[var(--text-secondary)] pl-11">
+              <div className="loading-spinner" />
+              <span>Translating &amp; executing on local DuckDB...</span>
             </div>
           )}
 
@@ -260,35 +302,25 @@ const ChatInterface = () => {
         </div>
       </div>
 
-      {/* Input Form */}
-      <div className="bg-white border-t border-gray-200 p-6">
-        <div className="max-w-4xl mx-auto">
-          <form onSubmit={handleSubmit} className="flex space-x-4">
-            <div className="flex-1">
-              <input
-                ref={inputRef}
-                type="text"
-                value={inputValue}
-                onChange={(e) => setInputValue(e.target.value)}
-                placeholder="Ask a question about your data..."
-                disabled={isLoading}
-                className="input-field"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={!inputValue.trim() || isLoading}
-              className="btn-primary disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-2"
-            >
-              <Send className="w-4 h-4" />
-              <span>Send</span>
-            </button>
-          </form>
-          
-          <div className="mt-2 text-xs text-gray-500">
-            Press Enter to send • All processing happens locally on your machine
-          </div>
-        </div>
+      <div className="glass-surface border-t border-[var(--glass-border)] px-6 py-4">
+        <form onSubmit={handleSubmit} className="max-w-5xl mx-auto flex gap-3">
+          <input
+            ref={inputRef}
+            type="text"
+            value={inputValue}
+            onChange={(e) => setInputValue(e.target.value)}
+            placeholder="Ask a question about your data (e.g., total revenue by region, join orders and customers)..."
+            disabled={isLoading}
+            className="input-field text-sm"
+          />
+          <button
+            type="submit"
+            disabled={!inputValue.trim() || isLoading}
+            className="btn-primary text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 shrink-0"
+          >
+            <Send className="w-4 h-4" /> Ask
+          </button>
+        </form>
       </div>
     </div>
   )

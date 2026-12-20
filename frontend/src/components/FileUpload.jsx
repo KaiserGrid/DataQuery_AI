@@ -5,205 +5,186 @@ import { useAppStore } from '../store/appStore'
 import { apiService } from '../services/api'
 
 const FileUpload = () => {
-  const { 
-    currentSessionId, 
-    uploadedFiles, 
-    addUploadedFile, 
-    setCurrentView 
+  const {
+    currentSessionId,
+    uploadedFiles,
+    addUploadedFile,
+    setSchema,
+    setRelationships,
+    setCurrentView,
   } = useAppStore()
-  
+
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState(null)
 
-  const onDrop = useCallback(async (acceptedFiles) => {
-    if (!currentSessionId) {
-      setUploadError('No active session. Please refresh the page.')
-      return
-    }
+  const onDrop = useCallback(
+    async (acceptedFiles) => {
+      if (!currentSessionId) {
+        setUploadError('No active session. Click Reset or wait for backend startup.')
+        return
+      }
+      if (!acceptedFiles.length) return
 
-    const file = acceptedFiles[0]
-    if (!file) return
+      setUploading(true)
+      setUploadError(null)
 
-    // Validate file type
-    const validTypes = ['.csv', '.xlsx', '.xls']
-    const fileExtension = '.' + file.name.split('.').pop().toLowerCase()
-    
-    if (!validTypes.includes(fileExtension)) {
-      setUploadError('Please upload a CSV or Excel file (.csv, .xlsx, .xls)')
-      return
-    }
+      try {
+        for (const file of acceptedFiles) {
+          const validTypes = ['.csv', '.xlsx', '.xls']
+          const ext = '.' + file.name.split('.').pop().toLowerCase()
+          if (!validTypes.includes(ext)) {
+            throw new Error(`Unsupported file "${file.name}". Use .csv, .xlsx, or .xls.`)
+          }
+          const response = await apiService.uploadFile(currentSessionId, file)
+          addUploadedFile({
+            name: file.name,
+            size: file.size,
+            type: file.type,
+            uploadedAt: new Date().toISOString(),
+            tables: response.tables,
+          })
+        }
 
-    setUploading(true)
-    setUploadError(null)
-
-    try {
-      const response = await apiService.uploadFile(currentSessionId, file)
-      
-      // Add file info to store
-      addUploadedFile({
-        name: file.name,
-        size: file.size,
-        type: file.type,
-        uploadedAt: new Date().toISOString(),
-        tables: response.tables
-      })
-
-      // Auto-navigate to schema view
-      setTimeout(() => {
+        // Refresh schema immediately so SchemaEditor never shows stale tables
+        const schemaResp = await apiService.getSchema(currentSessionId)
+        if (schemaResp.success) {
+          setSchema(schemaResp.schema)
+          setRelationships(schemaResp.relationships || [])
+        }
         setCurrentView('schema')
-      }, 1000)
-
-    } catch (error) {
-      console.error('Upload failed:', error)
-      setUploadError(error.response?.data?.detail || 'Failed to upload file')
-    } finally {
-      setUploading(false)
-    }
-  }, [currentSessionId, addUploadedFile, setCurrentView])
+      } catch (error) {
+        console.error('Upload failed:', error)
+        setUploadError(
+          error.response?.data?.detail || error.message || 'Failed to upload file'
+        )
+      } finally {
+        setUploading(false)
+      }
+    },
+    [currentSessionId, addUploadedFile, setSchema, setRelationships, setCurrentView]
+  )
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
     accept: {
       'text/csv': ['.csv'],
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
-      'application/vnd.ms-excel': ['.xls']
+      'application/vnd.ms-excel': ['.xls'],
     },
-    multiple: false,
-    disabled: uploading
+    multiple: true,
+    disabled: uploading,
   })
 
   const formatFileSize = (bytes) => {
-    if (bytes === 0) return '0 Bytes'
+    if (!bytes) return '0 Bytes'
     const k = 1024
     const sizes = ['Bytes', 'KB', 'MB', 'GB']
     const i = Math.floor(Math.log(bytes) / Math.log(k))
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
+    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`
   }
-
-  const clearError = () => setUploadError(null)
 
   return (
     <div className="h-full flex flex-col">
-      {/* Header */}
-      <div className="bg-white border-b border-gray-200 px-6 py-4">
-        <h1 className="text-2xl font-bold text-gray-900">Upload Your Data</h1>
-        <p className="text-gray-600 mt-1">
-          Upload CSV or Excel files to start analyzing your data with natural language queries
+      <div className="glass-surface border-b border-[var(--glass-border)] px-6 py-4">
+        <h1 className="text-xl font-semibold tracking-tight">Upload Data</h1>
+        <p className="text-sm text-[var(--text-secondary)] mt-0.5">
+          Drop one or more CSV / Excel files to materialize them into local DuckDB tables
         </p>
       </div>
 
-      {/* Content */}
       <div className="flex-1 p-6 overflow-auto">
         <div className="max-w-4xl mx-auto space-y-6">
-          
-          {/* Upload Area */}
           <div className="card">
             <div
               {...getRootProps()}
-              className={`border-2 border-dashed rounded-lg p-8 text-center cursor-pointer transition-colors ${
+              className={`border-2 border-dashed rounded-2xl p-10 text-center cursor-pointer transition-all ${
                 isDragActive
-                  ? 'border-primary-400 bg-primary-50'
+                  ? 'border-blue-500 bg-blue-500/10'
                   : uploading
-                  ? 'border-gray-200 bg-gray-50 cursor-not-allowed'
-                  : 'border-gray-300 hover:border-primary-400 hover:bg-primary-50'
+                  ? 'border-[var(--glass-border)] opacity-60 cursor-not-allowed'
+                  : 'border-[var(--glass-border-strong)] hover:border-blue-500/70 hover:bg-blue-500/5'
               }`}
             >
               <input {...getInputProps()} />
-              
-              <div className="space-y-4">
+              <div className="space-y-3">
                 {uploading ? (
                   <>
                     <div className="loading-spinner mx-auto" />
-                    <p className="text-gray-600">Uploading and processing your file...</p>
+                    <p className="text-[var(--text-secondary)] text-sm">
+                      Materializing tables into DuckDB...
+                    </p>
                   </>
                 ) : (
                   <>
-                    <Upload className="w-12 h-12 text-gray-400 mx-auto" />
+                    <div className="w-14 h-14 mx-auto rounded-2xl bg-blue-500/15 border border-blue-500/30 flex items-center justify-center">
+                      <Upload className="w-6 h-6 text-[var(--accent)]" />
+                    </div>
                     <div>
-                      <p className="text-lg font-medium text-gray-900">
-                        {isDragActive ? 'Drop your file here' : 'Drag & drop your file here'}
+                      <p className="text-lg font-medium">
+                        {isDragActive
+                          ? 'Drop files to load'
+                          : 'Drag & drop CSV or Excel files'}
                       </p>
-                      <p className="text-gray-600 mt-1">
-                        or click to browse your files
+                      <p className="text-sm text-[var(--text-secondary)] mt-1">
+                        or click to browse • multiple files supported for JOIN queries
                       </p>
                     </div>
-                    <div className="text-sm text-gray-500">
-                      Supports CSV, XLSX, and XLS files up to 100MB
+                    <div className="text-xs font-mono text-[var(--text-muted)]">
+                      .CSV · .XLSX · .XLS · 100% LOCAL
                     </div>
                   </>
                 )}
               </div>
             </div>
 
-            {/* Error Message */}
             {uploadError && (
-              <div className="mt-4 bg-red-50 border border-red-200 rounded-lg p-4">
-                <div className="flex items-start space-x-3">
-                  <AlertCircle className="w-5 h-5 text-red-500 mt-0.5" />
-                  <div className="flex-1">
-                    <p className="text-red-800 font-medium">Upload Failed</p>
-                    <p className="text-red-700 text-sm mt-1">{uploadError}</p>
-                  </div>
-                  <button
-                    onClick={clearError}
-                    className="text-red-500 hover:text-red-700"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+              <div className="mt-4 bg-red-500/10 border border-red-500/30 rounded-xl p-4 flex items-start gap-3">
+                <AlertCircle className="w-5 h-5 text-red-400 mt-0.5 shrink-0" />
+                <div className="flex-1 text-sm">
+                  <p className="font-medium text-red-400">Upload Failed</p>
+                  <p className="text-[var(--text-secondary)] mt-0.5">{uploadError}</p>
                 </div>
+                <button
+                  onClick={() => setUploadError(null)}
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
             )}
           </div>
 
-          {/* Uploaded Files */}
           {uploadedFiles.length > 0 && (
-            <div className="card">
-              <h3 className="text-lg font-semibold text-gray-900 mb-4">
-                Uploaded Files
-              </h3>
-              <div className="space-y-3">
-                {uploadedFiles.map((file, index) => (
-                  <div key={index} className="flex items-center space-x-4 p-4 bg-gray-50 rounded-lg">
-                    <FileText className="w-8 h-8 text-primary-600" />
-                    <div className="flex-1">
-                      <p className="font-medium text-gray-900">{file.name}</p>
-                      <p className="text-sm text-gray-600">
-                        {formatFileSize(file.size)} • Uploaded {new Date(file.uploadedAt).toLocaleString()}
+            <div className="card space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-semibold">Loaded Files</h3>
+                <button
+                  onClick={() => setCurrentView('schema')}
+                  className="btn-primary text-sm"
+                >
+                  Review Schema →
+                </button>
+              </div>
+              <div className="space-y-2.5">
+                {uploadedFiles.map((file, idx) => (
+                  <div
+                    key={`${file.name}-${idx}`}
+                    className="flex items-center gap-4 p-3.5 rounded-xl bg-white/5 border border-[var(--glass-border)]"
+                  >
+                    <FileText className="w-6 h-6 text-[var(--accent)] shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <p className="font-medium text-sm truncate">{file.name}</p>
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        {formatFileSize(file.size)} •{' '}
+                        {Object.keys(file.tables || {}).join(', ')}
                       </p>
-                      {file.tables && (
-                        <p className="text-sm text-primary-600 mt-1">
-                          {Object.keys(file.tables).length} table(s) loaded
-                        </p>
-                      )}
                     </div>
-                    <CheckCircle className="w-5 h-5 text-green-500" />
+                    <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
                   </div>
                 ))}
               </div>
-              
-              <div className="mt-4 pt-4 border-t border-gray-200">
-                <button
-                  onClick={() => setCurrentView('schema')}
-                  className="btn-primary"
-                >
-                  Review Data Schema →
-                </button>
-              </div>
             </div>
           )}
-
-          {/* Help Section */}
-          <div className="card bg-blue-50 border-blue-200">
-            <h3 className="text-lg font-semibold text-blue-900 mb-3">
-              Getting Started
-            </h3>
-            <div className="space-y-2 text-sm text-blue-800">
-              <p>• Upload CSV or Excel files with your data</p>
-              <p>• Review and adjust the detected data schema</p>
-              <p>• Ask questions about your data in plain English</p>
-              <p>• All processing happens locally on your machine</p>
-            </div>
-          </div>
         </div>
       </div>
     </div>

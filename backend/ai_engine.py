@@ -1,598 +1,844 @@
 """
 AI Engine Module
-Handles schema inference and natural language to SQL conversion using local AI models.
+Schema-aware, multi-table NL2SQL engine for DuckDB with pluggable local providers:
+1. Ollama (optional local HTTP LLM at OLLAMA_BASE_URL, zero cloud)
+2. Local T5 / Transformers seq2seq model (optional ML extra)
+3. ONNX Runtime model detection hook
+4. Upgraded deterministic DuckDB rule engine with JOIN support & value matching
 """
 
+from __future__ import annotations
+
+import logging
 import os
 import re
-import json
-import logging
-from typing import Dict, List, Any, Optional
-import duckdb
-from transformers import T5ForConditionalGeneration, T5Tokenizer, AutoTokenizer, AutoModelForSeq2SeqLM
-import torch
-import numpy as np
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import duckdb
+import requests
 
 logger = logging.getLogger(__name__)
 
+_NUMERIC_TYPES = (
+    "INT",
+    "INTEGER",
+    "BIGINT",
+    "SMALLINT",
+    "TINYINT",
+    "UBIGINT",
+    "UINTEGER",
+    "DOUBLE",
+    "FLOAT",
+    "REAL",
+    "DECIMAL",
+    "NUMERIC",
+    "HUGEINT",
+)
+_DATE_TYPES = ("DATE", "TIMESTAMP", "DATETIME", "TIME")
+_STOPWORDS = {
+    "the", "a", "an", "of", "in", "on", "for", "from", "to", "with", "and", "or",
+    "is", "are", "was", "were", "show", "me", "all", "get", "list", "find",
+    "display", "what", "which", "who", "how", "many", "give", "rows", "records",
+    "table", "data", "by", "per", "grouped", "group", "sort", "order", "top",
+    "bottom", "first", "last", "only", "that", "have", "has", "where",
+}
+
+
+@dataclass
+class GenerationResult:
+    sql: str
+    provider: str
+    explanation: str
+    warnings: List[str]
+
+
+def _quote_ident(name: str) -> str:
+    return f'"{str(name).replace(chr(34), chr(34) * 2)}"'
+
+
+def _extract_sql_from_text(text: str) -> str:
+    """Extract clean SQL from LLM output that may include markdown fences."""
+    fence = re.search(r"```(?:sql)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        return fence.group(1).strip().rstrip(";")
+    # Fallback: take from first SELECT or WITH
+    m = re.search(r"\b(WITH|SELECT)\b.*", text, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        candidate = m.group(0).strip()
+        # Cut off at first semicolon
+        return candidate.split(";")[0].strip()
+    return text.strip().rstrip(";")
+
 
 class AIEngine:
-    """AI-powered schema inference and NL2SQL engine"""
-    
+    """Schema-aware multi-table NL2SQL and schema inference engine."""
+
     def __init__(self):
-        """Initialize the AI engine with local models"""
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        logger.info(f"Initializing AI Engine on device: {self.device}")
-        
-        # Initialize models
-        self._init_models()
-        
-        # SQL keywords and patterns for fallback
-        self.sql_keywords = {
-            'select': ['show', 'display', 'list', 'get', 'find', 'what'],
-            'count': ['count', 'number', 'how many', 'total'],
-            'sum': ['sum', 'total', 'add up'],
-            'avg': ['average', 'mean', 'avg'],
-            'max': ['maximum', 'max', 'highest', 'largest'],
-            'min': ['minimum', 'min', 'lowest', 'smallest'],
-            'group by': ['group by', 'grouped by', 'by', 'per'],
-            'order by': ['sort', 'order', 'arrange'],
-            'where': ['where', 'filter', 'with', 'having']
-        }
-    
-    def _init_models(self):
-        """Initialize the AI models for schema inference and NL2SQL"""
+        self.ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "")
+        self.ollama_available = False
+        self.ollama_models: List[str] = []
+
         self.tokenizer = None
         self.model = None
         self.model_loaded = False
-        
-        # Define model paths to try (in order of preference)
-        model_paths = [
-            "./models/t5_base_wikisql",   # Better quality, try first
-            "./models/t5_small_nl2sql",   # Lightweight, fast
-            "../models/t5_base_wikisql",  # Alternative path
-            "../models/t5_small_nl2sql", 
-            "../local_t5_nl2sql",         # Existing model
+        self.t5_model_path: Optional[str] = None
+        self.onnx_model_path: Optional[str] = None
+        self.device = "cpu"
+
+        self._detect_ollama()
+        self._detect_onnx()
+        self._init_optional_t5()
+
+    def _detect_ollama(self) -> None:
+        """Probe local Ollama daemon (short timeout so startup stays instant)."""
+        try:
+            resp = requests.get(f"{self.ollama_url}/api/tags", timeout=1.0)
+            if resp.status_code == 200:
+                models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
+                self.ollama_models = models
+                if models:
+                    self.ollama_available = True
+                    if not self.ollama_model:
+                        preferred = [
+                            m for m in models
+                            if any(k in m.lower() for k in ("sql", "coder", "qwen", "llama", "gemma", "mistral"))
+                        ]
+                        self.ollama_model = preferred[0] if preferred else models[0]
+                    logger.info("Ollama detected with model: %s", self.ollama_model)
+        except Exception:
+            self.ollama_available = False
+
+    def _detect_onnx(self) -> None:
+        for base in ("./models", "../models"):
+            p = Path(base)
+            if p.exists():
+                found = list(p.rglob("*.onnx"))
+                if found:
+                    self.onnx_model_path = str(found[0])
+                    logger.info("ONNX model detected at %s", self.onnx_model_path)
+                    return
+
+    def _init_optional_t5(self) -> None:
+        """Lazily load local T5 model only if both files and ML packages are installed."""
+        candidate_paths = [
+            "./models/t5_base_wikisql",
+            "./models/t5_small_nl2sql",
+            "../models/t5_base_wikisql",
+            "../models/t5_small_nl2sql",
+            "../local_t5_nl2sql",
         ]
-        
-        for model_path in model_paths:
-            if self._try_load_model(model_path):
-                break
-        
-        if not self.model_loaded:
-            logger.warning("No AI models found, using rule-based fallback")
-    
-    def _try_load_model(self, model_path: str) -> bool:
-        """Try to load a model from the given path"""
+        existing = [Path(p) for p in candidate_paths if Path(p).exists()]
+        if not existing:
+            logger.info("No local T5 model directories found; using Ollama/rules.")
+            return
+
         try:
-            model_path = Path(model_path)
-            if not model_path.exists():
-                return False
-            
-            logger.info(f"Attempting to load model from: {model_path}")
-            
-            # Load T5 model and tokenizer
-            self.tokenizer = T5Tokenizer.from_pretrained(str(model_path))
-            self.model = T5ForConditionalGeneration.from_pretrained(str(model_path))
-            
-            # Move to appropriate device
-            self.model.to(self.device)
-            self.model.eval()  # Set to evaluation mode
-            
-            self.model_loaded = True
-            logger.info(f"✅ Successfully loaded model from: {model_path}")
-            logger.info(f"📊 Model parameters: {sum(p.numel() for p in self.model.parameters()):,}")
-            
-            return True
-            
-        except Exception as e:
-            logger.warning(f"Failed to load model from {model_path}: {str(e)}")
-            return False
-    
-    def infer_schema(self, connection: duckdb.DuckDBPyConnection, basic_schema: Dict[str, Any]) -> Dict[str, Any]:
-        """Infer enhanced schema information using AI analysis"""
-        enhanced_schema = {}
-        
+            import torch
+            from transformers import T5ForConditionalGeneration, T5Tokenizer
+        except ImportError:
+            logger.info("Optional ML packages (torch/transformers) not installed.")
+            return
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        for model_path in existing:
+            try:
+                self.tokenizer = T5Tokenizer.from_pretrained(str(model_path))
+                self.model = T5ForConditionalGeneration.from_pretrained(str(model_path))
+                self.model.to(self.device)
+                self.model.eval()
+                self.model_loaded = True
+                self.t5_model_path = str(model_path)
+                logger.info("Loaded local T5 model from %s (%s)", model_path, self.device)
+                return
+            except Exception as e:
+                logger.warning("Failed loading T5 model from %s: %s", model_path, e)
+
+    def get_status(self) -> Dict[str, Any]:
+        active = "ollama" if self.ollama_available else ("t5" if self.model_loaded else "rules")
+        return {
+            "active_provider": active,
+            "ollama": {
+                "available": self.ollama_available,
+                "url": self.ollama_url,
+                "model": self.ollama_model or None,
+                "models": self.ollama_models,
+            },
+            "t5": {
+                "available": self.model_loaded,
+                "path": self.t5_model_path,
+                "device": self.device,
+            },
+            "onnx": {
+                "detected": self.onnx_model_path is not None,
+                "path": self.onnx_model_path,
+            },
+            "rules": {"available": True},
+        }
+
+    # ------------------------------------------------------------------
+    # Schema inference & relationship enrichment
+    # ------------------------------------------------------------------
+    def infer_schema(
+        self,
+        connection: duckdb.DuckDBPyConnection,
+        basic_schema: Dict[str, Any],
+        relationships: Optional[List[Dict[str, Any]]] = None,
+        overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Enrich basic DuckDB schema with semantic types, descriptions, keys, and suggestions."""
+        relationships = relationships or []
+        overrides = overrides or {}
+        enhanced_schema: Dict[str, Any] = {}
+
         for table_name, table_info in basic_schema.items():
-            enhanced_table = {
-                'name': table_name,
-                'columns': [],
-                'relationships': [],
-                'suggested_queries': []
-            }
-            
-            for column in table_info['columns']:
-                enhanced_column = {
-                    'name': column['name'],
-                    'type': column['type'],
-                    'nullable': column['nullable'],
-                    'semantic_type': self._infer_semantic_type(column['name'], table_info.get('sample_data', [])),
-                    'description': self._generate_column_description(column['name']),
-                    'is_primary_key': self._is_likely_primary_key(column['name']),
-                    'is_foreign_key': self._is_likely_foreign_key(column['name'])
-                }
-                enhanced_table['columns'].append(enhanced_column)
-            
-            # Generate suggested queries for this table
-            enhanced_table['suggested_queries'] = self._generate_suggested_queries(table_name, enhanced_table['columns'])
-            
-            enhanced_schema[table_name] = enhanced_table
-        
-        return enhanced_schema
-    
-    def _infer_semantic_type(self, column_name: str, sample_data: List[Dict]) -> str:
-        """Infer the semantic type of a column based on name and sample data"""
-        column_lower = column_name.lower()
-        
-        # Date/Time patterns
-        if any(keyword in column_lower for keyword in ['date', 'time', 'created', 'updated', 'timestamp']):
-            return 'datetime'
-        
-        # ID patterns
-        if any(keyword in column_lower for keyword in ['id', '_id', 'key', 'pk']):
-            return 'identifier'
-        
-        # Name patterns
-        if any(keyword in column_lower for keyword in ['name', 'title', 'label', 'description']):
-            return 'text'
-        
-        # Numeric patterns
-        if any(keyword in column_lower for keyword in ['amount', 'price', 'cost', 'value', 'total', 'count', 'number']):
-            return 'numeric'
-        
-        # Category patterns
-        if any(keyword in column_lower for keyword in ['type', 'category', 'status', 'state', 'class']):
-            return 'categorical'
-        
-        # Email pattern
-        if 'email' in column_lower or 'mail' in column_lower:
-            return 'email'
-        
-        # Phone pattern
-        if 'phone' in column_lower or 'tel' in column_lower:
-            return 'phone'
-        
-        # Address pattern
-        if any(keyword in column_lower for keyword in ['address', 'street', 'city', 'state', 'zip', 'postal']):
-            return 'address'
-        
-        return 'general'
-    
-    def _generate_column_description(self, column_name: str) -> str:
-        """Generate a human-readable description for a column"""
-        # Simple description generation based on column name
-        name_parts = column_name.replace('_', ' ').replace('-', ' ').split()
-        return ' '.join(word.capitalize() for word in name_parts)
-    
-    def _is_likely_primary_key(self, column_name: str) -> bool:
-        """Determine if a column is likely a primary key"""
-        column_lower = column_name.lower()
-        return column_lower in ['id', 'pk', 'primary_key'] or column_lower.endswith('_id')
-    
-    def _is_likely_foreign_key(self, column_name: str) -> bool:
-        """Determine if a column is likely a foreign key"""
-        column_lower = column_name.lower()
-        return column_lower.endswith('_id') and column_lower != 'id'
-    
-    def _generate_suggested_queries(self, table_name: str, columns: List[Dict]) -> List[str]:
-        """Generate suggested natural language queries for a table"""
-        suggestions = []
-        
-        # Basic queries
-        suggestions.append(f"Show all data from {table_name}")
-        suggestions.append(f"Count the number of rows in {table_name}")
-        
-        # Find numeric columns for aggregation suggestions
-        numeric_columns = [col for col in columns if col['semantic_type'] == 'numeric']
-        for col in numeric_columns[:2]:  # Limit to first 2 numeric columns
-            suggestions.append(f"What is the average {col['description'].lower()}?")
-            suggestions.append(f"What is the total {col['description'].lower()}?")
-        
-        # Find categorical columns for grouping suggestions
-        categorical_columns = [col for col in columns if col['semantic_type'] == 'categorical']
-        for col in categorical_columns[:2]:  # Limit to first 2 categorical columns
-            suggestions.append(f"Group data by {col['description'].lower()}")
-        
-        return suggestions[:5]  # Limit to 5 suggestions
-    
-    def generate_sql(self, schema: Dict[str, Any], natural_language_query: str) -> str:
-        """Generate SQL query from natural language using hybrid AI + rule-based approach"""
-        try:
-            # Use rule-based approach as primary (more reliable)
-            rule_based_sql = self._fallback_nl2sql(schema, natural_language_query)
-            
-            # Try to enhance with AI if model is loaded
-            if self.model_loaded:
-                try:
-                    ai_sql = self._ai_nl2sql(schema, natural_language_query)
-                    if ai_sql and self._is_better_sql(ai_sql, rule_based_sql, natural_language_query):
-                        logger.info(f"Using AI-enhanced SQL: {ai_sql}")
-                        return ai_sql
-                except Exception as e:
-                    logger.warning(f"AI enhancement failed, using rule-based: {str(e)}")
-            
-            logger.info(f"Using rule-based SQL: {rule_based_sql}")
-            return rule_based_sql
-            
-        except Exception as e:
-            logger.error(f"Failed to generate SQL: {str(e)}")
-            raise Exception(f"Could not understand the query: {str(e)}")
-    
-    def _is_better_sql(self, ai_sql: str, rule_sql: str, query: str) -> bool:
-        """Determine if AI-generated SQL is better than rule-based SQL"""
-        # Simple heuristics to compare SQL quality
-        ai_score = self._score_sql(ai_sql, query)
-        rule_score = self._score_sql(rule_sql, query)
-        
-        # AI must be significantly better to override rule-based
-        return ai_score > rule_score + 2 and self._is_valid_sql(ai_sql)
-    
-    def _ai_nl2sql(self, schema: Dict[str, Any], natural_language_query: str) -> Optional[str]:
-        """Generate SQL using the fine-tuned AI model"""
-        if not self.model_loaded:
-            return None
-        
-        try:
-            # Try multiple prompt formats for better results
-            prompt_formats = [
-                f"translate to SQL: {natural_language_query}",
-                f"question: {natural_language_query}",
-                f"Generate SQL for: {natural_language_query}",
+            table_override = overrides.get(table_name, {})
+            col_overrides = table_override.get("columns", {})
+            table_rels = [
+                r for r in relationships
+                if r["left_table"] == table_name or r["right_table"] == table_name
             ]
-            
-            best_sql = None
-            best_score = 0
-            
-            for prompt in prompt_formats:
-                try:
-                    sql = self._generate_with_prompt(prompt, schema)
-                    if sql and self._is_valid_sql(sql):
-                        # Simple scoring based on SQL keywords
-                        score = self._score_sql(sql, natural_language_query)
-                        if score > best_score:
-                            best_sql = sql
-                            best_score = score
-                except:
-                    continue
-            
-            return best_sql
-            
-        except Exception as e:
-            logger.error(f"AI SQL generation failed: {str(e)}")
-            return None
-    
-    def _generate_with_prompt(self, prompt: str, schema: Dict[str, Any]) -> Optional[str]:
-        """Generate SQL with a specific prompt format"""
-        # Tokenize input
-        inputs = self.tokenizer(
-            prompt,
-            return_tensors="pt",
-            max_length=256,
-            truncation=True,
-            padding=True
-        ).to(self.device)
-        
-        # Generate SQL
-        with torch.no_grad():
-            outputs = self.model.generate(
-                **inputs,
-                max_length=128,
-                num_beams=3,
-                early_stopping=True,
-                do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id,
-                eos_token_id=self.tokenizer.eos_token_id
+            enhanced_cols = []
+            for column in table_info["columns"]:
+                cname = column["name"]
+                ov = col_overrides.get(cname, {})
+                inferred_type = self._infer_semantic_type(cname, column["type"], table_info.get("sample_data", []))
+                enhanced_cols.append(
+                    {
+                        "name": cname,
+                        "type": column["type"],
+                        "nullable": column["nullable"],
+                        "semantic_type": ov.get("semantic_type") or inferred_type,
+                        "description": ov.get("description") or self._generate_column_description(cname),
+                        "is_primary_key": self._is_likely_primary_key(cname),
+                        "is_foreign_key": self._is_likely_foreign_key(cname),
+                    }
+                )
+
+            enhanced_schema[table_name] = {
+                "name": table_name,
+                "row_count": table_info.get("row_count", 0),
+                "columns": enhanced_cols,
+                "sample_data": table_info.get("sample_data", []),
+                "relationships": table_rels,
+                "suggested_queries": self._generate_suggested_queries(
+                    table_name, enhanced_cols, table_rels
+                ),
+            }
+
+        return enhanced_schema
+
+    def _infer_semantic_type(
+        self, column_name: str, sql_type: str, sample_data: List[Dict[str, Any]]
+    ) -> str:
+        low = column_name.lower()
+        t_up = (sql_type or "").upper()
+
+        if any(dt in t_up for dt in _DATE_TYPES) or any(
+            k in low for k in ("date", "time", "created", "updated", "timestamp", "year")
+        ):
+            return "datetime"
+        if low in ("id", "pk") or low.endswith("_id") or low.endswith("_key") or low.endswith("_code"):
+            return "identifier"
+        if "email" in low or "mail" in low:
+            return "email"
+        if "phone" in low or "mobile" in low or low.endswith("_tel"):
+            return "phone"
+        if any(k in low for k in ("address", "street", "city", "country", "zip", "postal", "region")):
+            return "address"
+        if any(nt in t_up for nt in _NUMERIC_TYPES) or any(
+            k in low for k in ("amount", "price", "cost", "salary", "revenue", "total", "qty", "quantity", "score", "age", "rate")
+        ):
+            return "numeric"
+        if any(k in low for k in ("status", "type", "category", "department", "dept", "state", "class", "tier", "grade", "group")):
+            return "categorical"
+        if any(k in low for k in ("name", "title", "label", "description", "notes", "comment")):
+            return "text"
+        # Peek at sample values
+        vals = [row.get(column_name) for row in sample_data if row.get(column_name) is not None]
+        if vals and all(isinstance(v, bool) for v in vals):
+            return "categorical"
+        return "general"
+
+    def _generate_column_description(self, column_name: str) -> str:
+        parts = column_name.replace("_", " ").replace("-", " ").split()
+        return " ".join(p.capitalize() for p in parts)
+
+    def _is_likely_primary_key(self, column_name: str) -> bool:
+        low = column_name.lower()
+        return low in {"id", "pk", "primary_key"}
+
+    def _is_likely_foreign_key(self, column_name: str) -> bool:
+        low = column_name.lower()
+        return low.endswith("_id") and low != "id"
+
+    def _generate_suggested_queries(
+        self,
+        table_name: str,
+        columns: List[Dict[str, Any]],
+        relationships: List[Dict[str, Any]],
+    ) -> List[str]:
+        suggestions = [
+            f"Show all rows from {table_name}",
+            f"How many rows are in {table_name}?",
+        ]
+        num_cols = [c for c in columns if c["semantic_type"] == "numeric"]
+        cat_cols = [c for c in columns if c["semantic_type"] == "categorical"]
+
+        if num_cols:
+            col_label = num_cols[0]["description"].lower()
+            suggestions.append(f"What is the average {col_label} in {table_name}?")
+            suggestions.append(f"Top 5 rows by {col_label} in {table_name}")
+        if cat_cols:
+            cat_label = cat_cols[0]["description"].lower()
+            if num_cols:
+                suggestions.append(
+                    f"Total {num_cols[0]['description'].lower()} by {cat_label} in {table_name}"
+                )
+            else:
+                suggestions.append(f"Count {table_name} grouped by {cat_label}")
+        if relationships:
+            rel = relationships[0]
+            suggestions.append(
+                f"Join {rel['left_table']} and {rel['right_table']} on {rel['left_column']}"
             )
-        
-        # Decode the generated SQL
-        generated_sql = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
-        
-        # Clean and validate the SQL
-        return self._clean_generated_sql(generated_sql, schema)
-    
-    def _is_valid_sql(self, sql: str) -> bool:
-        """Check if the generated SQL looks valid"""
-        sql_upper = sql.upper()
-        return any(keyword in sql_upper for keyword in ['SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER'])
-    
-    def _score_sql(self, sql: str, query: str) -> int:
-        """Simple scoring function for SQL quality"""
-        score = 0
-        sql_upper = sql.upper()
-        query_lower = query.lower()
-        
-        # Basic SQL structure
-        if 'SELECT' in sql_upper:
-            score += 1
-        if 'FROM' in sql_upper:
-            score += 1
-        
-        # Query-specific scoring
-        if any(word in query_lower for word in ['count', 'number', 'how many']) and 'COUNT' in sql_upper:
-            score += 3
-        if any(word in query_lower for word in ['average', 'avg']) and 'AVG' in sql_upper:
-            score += 3
-        if any(word in query_lower for word in ['sum', 'total']) and 'SUM' in sql_upper:
-            score += 3
-        if any(word in query_lower for word in ['max', 'highest']) and 'MAX' in sql_upper:
-            score += 3
-        if any(word in query_lower for word in ['min', 'lowest']) and 'MIN' in sql_upper:
-            score += 3
-        if any(word in query_lower for word in ['group', 'by']) and 'GROUP BY' in sql_upper:
-            score += 2
-        
-        return score
-    
-    def _prepare_schema_context(self, schema: Dict[str, Any]) -> str:
-        """Prepare schema context for the AI model"""
-        context_parts = []
-        
+        return suggestions[:6]
+
+    # ------------------------------------------------------------------
+    # Schema context builder (shared by Ollama, T5, and debugging)
+    # ------------------------------------------------------------------
+    def _prepare_schema_context(
+        self, schema: Dict[str, Any], relationships: Optional[List[Dict[str, Any]]] = None
+    ) -> str:
+        lines: List[str] = []
         for table_name, table_info in schema.items():
-            columns = [col['name'] for col in table_info['columns']]
-            context_parts.append(f"table {table_name} columns: {', '.join(columns)}")
-        
-        return " | ".join(context_parts)
-    
-    def _clean_generated_sql(self, sql: str, schema: Dict[str, Any]) -> str:
-        """Clean and validate the generated SQL"""
-        # Remove extra whitespace
-        sql = re.sub(r'\s+', ' ', sql.strip())
-        
-        # Get table name and columns
-        table_name = list(schema.keys())[0] if schema else "table"
-        columns = [col['name'] for col in schema[table_name]['columns']] if schema else []
-        
-        # Replace generic "table" with actual table name
-        sql = re.sub(r'\bFROM\s+table\b', f'FROM "{table_name}"', sql, flags=re.IGNORECASE)
-        
-        # If the SQL is completely malformed, try to reconstruct it
-        if not self._is_valid_sql(sql) or "syntax error" in sql.lower():
-            return self._reconstruct_sql_from_intent(sql, table_name, columns)
-        
-        # Ensure it starts with SELECT
-        if not sql.upper().startswith('SELECT'):
-            if any(keyword in sql.upper() for keyword in ['COUNT', 'SUM', 'AVG', 'MAX', 'MIN']):
-                sql = 'SELECT ' + sql
-            else:
-                sql = f'SELECT * FROM "{table_name}"'
-        
-        # Add FROM clause if missing
-        if "FROM" not in sql.upper():
-            # Find where to insert FROM clause
-            select_part = sql
-            if "WHERE" in sql.upper():
-                parts = re.split(r'\s+WHERE\s+', sql, flags=re.IGNORECASE)
-                select_part = parts[0]
-                where_part = parts[1] if len(parts) > 1 else ""
-                sql = f'{select_part} FROM "{table_name}" WHERE {where_part}'
-            elif "GROUP BY" in sql.upper():
-                parts = re.split(r'\s+GROUP BY\s+', sql, flags=re.IGNORECASE)
-                select_part = parts[0]
-                group_part = parts[1] if len(parts) > 1 else ""
-                sql = f'{select_part} FROM "{table_name}" GROUP BY {group_part}'
-            elif "ORDER BY" in sql.upper():
-                parts = re.split(r'\s+ORDER BY\s+', sql, flags=re.IGNORECASE)
-                select_part = parts[0]
-                order_part = parts[1] if len(parts) > 1 else ""
-                sql = f'{select_part} FROM "{table_name}" ORDER BY {order_part}'
-            else:
-                sql = f'{select_part} FROM "{table_name}"'
-        
-        # Fix column references - ensure they exist in schema
-        if columns:
-            for col in columns:
-                # Replace unquoted column names with quoted ones
-                sql = re.sub(rf'\b{col}\b', f'"{col}"', sql, flags=re.IGNORECASE)
-        
-        # Add LIMIT if not present (safety measure)
-        if "LIMIT" not in sql.upper():
-            sql += " LIMIT 100"
-        
-        return sql
-    
-    def _reconstruct_sql_from_intent(self, malformed_sql: str, table_name: str, columns: List[str]) -> str:
-        """Reconstruct SQL from malformed output by analyzing intent"""
-        sql_upper = malformed_sql.upper()
-        
-        # Check for aggregation functions
-        if 'AVG' in sql_upper and any('salary' in col.lower() for col in columns):
-            salary_col = next((col for col in columns if 'salary' in col.lower()), columns[0])
-            return f'SELECT AVG("{salary_col}") as avg_salary FROM "{table_name}" LIMIT 100'
-        
-        if 'COUNT' in sql_upper:
-            return f'SELECT COUNT(*) as count FROM "{table_name}" LIMIT 100'
-        
-        if 'SUM' in sql_upper and any('salary' in col.lower() for col in columns):
-            salary_col = next((col for col in columns if 'salary' in col.lower()), columns[0])
-            return f'SELECT SUM("{salary_col}") as total_salary FROM "{table_name}" LIMIT 100'
-        
-        if 'MAX' in sql_upper and any('salary' in col.lower() for col in columns):
-            salary_col = next((col for col in columns if 'salary' in col.lower()), columns[0])
-            return f'SELECT * FROM "{table_name}" ORDER BY "{salary_col}" DESC LIMIT 1'
-        
-        if 'MIN' in sql_upper and any('salary' in col.lower() for col in columns):
-            salary_col = next((col for col in columns if 'salary' in col.lower()), columns[0])
-            return f'SELECT * FROM "{table_name}" ORDER BY "{salary_col}" ASC LIMIT 1'
-        
-        # Check for WHERE conditions
-        if 'WHERE' in sql_upper:
-            if any('department' in col.lower() for col in columns):
-                dept_col = next((col for col in columns if 'department' in col.lower()), None)
-                if dept_col and 'engineering' in malformed_sql.lower():
-                    return f'SELECT * FROM "{table_name}" WHERE "{dept_col}" = \'Engineering\' LIMIT 100'
-            
-            if any('active' in col.lower() for col in columns):
-                active_col = next((col for col in columns if 'active' in col.lower()), None)
-                if active_col:
-                    return f'SELECT * FROM "{table_name}" WHERE "{active_col}" = true LIMIT 100'
-        
-        # Default fallback
-        return f'SELECT * FROM "{table_name}" LIMIT 100'
-    
-    def _fallback_nl2sql(self, schema: Dict[str, Any], query: str) -> str:
-        """Rule-based fallback for NL2SQL conversion"""
-        query_lower = query.lower().strip()
-        
-        # Get the first table (assuming single table for now)
+            cols_desc = ", ".join(
+                f"{col['name']} {col['type']}" for col in table_info.get("columns", [])
+            )
+            rc = table_info.get("row_count")
+            rc_str = f" (~{rc} rows)" if rc is not None else ""
+            lines.append(f"TABLE {table_name}{rc_str}: ({cols_desc})")
+            samples = table_info.get("sample_data", [])[:2]
+            if samples:
+                lines.append(f"  SAMPLE: {samples}")
+        if relationships:
+            rel_lines = [
+                f"{r['left_table']}.{r['left_column']} = {r['right_table']}.{r['right_column']}"
+                for r in relationships[:6]
+            ]
+            lines.append("RELATIONSHIPS: " + "; ".join(rel_lines))
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Public NL2SQL entry point with DuckDB validation & retry
+    # ------------------------------------------------------------------
+    def generate_sql_detailed(
+        self,
+        schema: Dict[str, Any],
+        natural_language_query: str,
+        relationships: Optional[List[Dict[str, Any]]] = None,
+        connection: Optional[duckdb.DuckDBPyConnection] = None,
+        validator: Optional[Callable[[str], Tuple[bool, Optional[str]]]] = None,
+    ) -> GenerationResult:
         if not schema:
-            raise Exception("No data loaded. Please upload a file first.")
-        
-        table_name = list(schema.keys())[0]
-        table_info = schema[table_name]
-        columns = [col['name'] for col in table_info['columns']]
-        
-        # Department-specific queries (check early to avoid conflicts)
-        dept_col = next((col for col in columns if 'department' in col.lower()), None)
-        if dept_col:
-            # Check for specific department names
-            departments = ['engineering', 'sales', 'marketing', 'hr', 'finance', 'it', 'operations']
-            for dept in departments:
-                if dept in query_lower and ('in' in query_lower or 'from' in query_lower or 'show' in query_lower):
-                    dept_name = dept.capitalize()
-                    return f'SELECT * FROM "{table_name}" WHERE "{dept_col}" = \'{dept_name}\' LIMIT 100'
-        
-        # List distinct values queries (check before "show all employees")
-        if ('list all' in query_lower or 'list' in query_lower) and 'department' in query_lower and dept_col:
-            return f'SELECT DISTINCT "{dept_col}" FROM "{table_name}" ORDER BY "{dept_col}"'
-        elif 'list all' in query_lower and 'name' in query_lower:
-            name_cols = [col for col in columns if 'name' in col.lower()]
-            if name_cols:
-                cols_str = ', '.join([f'"{col}"' for col in name_cols])
-                return f'SELECT {cols_str} FROM "{table_name}" ORDER BY "{name_cols[0]}" LIMIT 100'
-        
-        # Basic patterns
-        if any(word in query_lower for word in ['show all', 'display all', 'list all', 'get all']):
-            # Make sure it's not asking for specific departments or lists
-            if not any(dept in query_lower for dept in ['department', 'marketing', 'engineering', 'sales', 'hr']):
-                return f'SELECT * FROM "{table_name}" LIMIT 100'
-        
-        if any(word in query_lower for word in ['count', 'how many', 'number of']):
-            # Check if it's a group by count
-            if 'by' in query_lower and any('department' in col.lower() for col in columns):
-                dept_col = next((col for col in columns if 'department' in col.lower()), None)
-                if dept_col:
-                    return f'SELECT "{dept_col}", COUNT(*) as count FROM "{table_name}" GROUP BY "{dept_col}"'
-            return f'SELECT COUNT(*) as count FROM "{table_name}"'
-        
-        # Look for column names in the query (check both cleaned and semantic names)
-        mentioned_columns = []
-        for col in columns:
-            col_lower = col.lower()
-            # Direct column name match
-            if col_lower in query_lower:
-                mentioned_columns.append(col)
-            # Semantic matching for common patterns
-            elif 'age' in query_lower and 'age' in col_lower:
-                mentioned_columns.append(col)
-            elif 'active' in query_lower and 'active' in col_lower:
-                mentioned_columns.append(col)
-            elif 'name' in query_lower and 'name' in col_lower:
-                mentioned_columns.append(col)
-            elif 'email' in query_lower and 'email' in col_lower:
-                mentioned_columns.append(col)
-            elif 'id' in query_lower and 'id' in col_lower:
-                mentioned_columns.append(col)
-            elif 'department' in query_lower and 'department' in col_lower:
-                mentioned_columns.append(col)
-            elif ('salary' in query_lower or 'paid' in query_lower or 'pay' in query_lower) and 'salary' in col_lower:
-                mentioned_columns.append(col)
-            elif ('hire' in query_lower or 'start' in query_lower) and ('hire' in col_lower or 'start' in col_lower):
-                mentioned_columns.append(col)
-            elif 'date' in query_lower and 'date' in col_lower:
-                mentioned_columns.append(col)
-        
-        # Aggregation queries
-        if 'average' in query_lower or 'avg' in query_lower:
-            numeric_cols = [col for col in mentioned_columns if self._is_numeric_column(table_info, col)]
-            if numeric_cols:
-                return f'SELECT AVG("{numeric_cols[0]}") as average_{numeric_cols[0]} FROM "{table_name}"'
-        
-        if 'sum' in query_lower or 'total' in query_lower:
-            numeric_cols = [col for col in mentioned_columns if self._is_numeric_column(table_info, col)]
-            if numeric_cols:
-                return f'SELECT SUM("{numeric_cols[0]}") as total_{numeric_cols[0]} FROM "{table_name}"'
-        
-        # Top N queries (check before max/highest)
-        if 'top' in query_lower and any(num in query_lower for num in ['1', '2', '3', '5', '10']):
-            num = next((n for n in ['10', '5', '3', '2', '1'] if n in query_lower), '3')
-            if 'highest' in query_lower or 'paid' in query_lower:
-                salary_col = next((col for col in columns if 'salary' in col.lower()), None)
-                if salary_col:
-                    return f'SELECT * FROM "{table_name}" ORDER BY "{salary_col}" DESC LIMIT {num}'
-        
-        if 'maximum' in query_lower or 'max' in query_lower or 'highest' in query_lower:
-            # Find numeric columns, prioritize salary
-            numeric_cols = [col for col in columns if self._is_numeric_column(table_info, col)]
-            salary_cols = [col for col in numeric_cols if 'salary' in col.lower()]
-            target_col = salary_cols[0] if salary_cols else (numeric_cols[0] if numeric_cols else None)
-            
-            if target_col:
-                # If asking "who has the highest", return the full record
-                if 'who' in query_lower or 'employee' in query_lower:
-                    return f'SELECT * FROM "{table_name}" ORDER BY "{target_col}" DESC LIMIT 1'
-                else:
-                    return f'SELECT MAX("{target_col}") as max_{target_col} FROM "{table_name}"'
-        
-        if 'minimum' in query_lower or 'min' in query_lower or 'lowest' in query_lower:
-            # Find numeric columns, prioritize salary
-            numeric_cols = [col for col in columns if self._is_numeric_column(table_info, col)]
-            salary_cols = [col for col in numeric_cols if 'salary' in col.lower()]
-            target_col = salary_cols[0] if salary_cols else (numeric_cols[0] if numeric_cols else None)
-            
-            if target_col:
-                # If asking "who has the lowest", return the full record
-                if 'who' in query_lower or 'employee' in query_lower:
-                    return f'SELECT * FROM "{table_name}" ORDER BY "{target_col}" ASC LIMIT 1'
-                else:
-                    return f'SELECT MIN("{target_col}") as min_{target_col} FROM "{table_name}"'
-        
-        # Group by queries
-        if 'group by' in query_lower or 'grouped by' in query_lower or ('count' in query_lower and 'by' in query_lower):
-            categorical_cols = [col for col in mentioned_columns if self._is_categorical_column(table_info, col)]
-            if categorical_cols:
-                return f'SELECT "{categorical_cols[0]}", COUNT(*) as count FROM "{table_name}" GROUP BY "{categorical_cols[0]}"'
-        
+            raise ValueError("No data loaded. Please upload a CSV or Excel file first.")
 
-        
-        # Active employees filter
-        if 'active' in query_lower and 'only' in query_lower:
-            active_col = next((col for col in columns if 'active' in col.lower()), None)
-            if active_col:
-                return f'SELECT * FROM "{table_name}" WHERE "{active_col}" = true LIMIT 100'
-        
-        # Date-based filters
-        if 'after' in query_lower and '2020' in query_lower:
-            date_col = next((col for col in columns if 'date' in col.lower() or 'hire' in col.lower()), None)
-            if date_col:
-                return f'SELECT * FROM "{table_name}" WHERE "{date_col}" > \'2020-01-01\' LIMIT 100'
-        
+        relationships = relationships or []
+        warnings: List[str] = []
 
-        
-        # Filter queries (simple WHERE clauses)
-        if 'where' in query_lower or 'with' in query_lower or 'filter' in query_lower:
-            # This is a simplified approach - in production, you'd need more sophisticated parsing
-            if mentioned_columns:
-                return f'SELECT * FROM "{table_name}" WHERE "{mentioned_columns[0]}" IS NOT NULL LIMIT 100'
-        
-        # Default: show specific columns if mentioned, otherwise show all
-        if mentioned_columns:
-            cols_str = ', '.join([f'"{col}"' for col in mentioned_columns])
-            return f'SELECT {cols_str} FROM "{table_name}" LIMIT 100'
-        
-        # Fallback to showing all data
-        return f'SELECT * FROM "{table_name}" LIMIT 100'
-    
-    def _is_numeric_column(self, table_info: Dict, column_name: str) -> bool:
-        """Check if a column is numeric"""
-        for col in table_info['columns']:
-            if col['name'] == column_name:
-                return col['type'].upper() in ['INTEGER', 'BIGINT', 'DOUBLE', 'FLOAT', 'DECIMAL', 'NUMERIC']
-        return False
-    
-    def _is_categorical_column(self, table_info: Dict, column_name: str) -> bool:
-        """Check if a column is categorical"""
-        for col in table_info['columns']:
-            if col['name'] == column_name:
-                return col['type'].upper() in ['VARCHAR', 'TEXT', 'STRING'] or col.get('semantic_type') == 'categorical'
-        return False
+        # 1. Try Ollama with schema-aware prompt + DuckDB validation retry
+        if self.ollama_available:
+            res = self._try_ollama_with_retry(
+                schema, natural_language_query, relationships, validator
+            )
+            if res is not None:
+                return res
+            warnings.append("Local Ollama query failed validation; fell back to DuckDB rule engine.")
+
+        # 2. Try local T5 seq2seq model WITH schema context
+        if self.model_loaded:
+            ai_sql = self._ai_nl2sql_t5(schema, natural_language_query, relationships)
+            if ai_sql:
+                if validator is None or validator(ai_sql)[0]:
+                    return GenerationResult(
+                        sql=ai_sql,
+                        provider="t5",
+                        explanation="Generated by local T5 model using full schema context.",
+                        warnings=warnings,
+                    )
+                warnings.append("Local T5 SQL failed DuckDB validation; fell back to rule engine.")
+
+        # 3. Upgraded deterministic schema-aware DuckDB rule engine
+        rule_sql, explanation = self._rule_based_nl2sql(
+            schema, natural_language_query, relationships, connection
+        )
+        if validator is not None:
+            ok, err = validator(rule_sql)
+            if not ok:
+                warnings.append(f"Adjusted query after validation note: {err}")
+                first_table = _quote_ident(next(iter(schema.keys())))
+                rule_sql = f"SELECT * FROM {first_table} LIMIT 100"
+                explanation = "Fell back to safe preview query."
+
+        return GenerationResult(
+            sql=rule_sql,
+            provider="rules",
+            explanation=explanation,
+            warnings=warnings,
+        )
+
+    def generate_sql(
+        self,
+        schema: Dict[str, Any],
+        natural_language_query: str,
+        relationships: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        return self.generate_sql_detailed(schema, natural_language_query, relationships).sql
+
+    # ------------------------------------------------------------------
+    # Provider 1: Ollama (with 1-shot DuckDB self-repair retry)
+    # ------------------------------------------------------------------
+    def _try_ollama_with_retry(
+        self,
+        schema: Dict[str, Any],
+        question: str,
+        relationships: List[Dict[str, Any]],
+        validator: Optional[Callable[[str], Tuple[bool, Optional[str]]]],
+    ) -> Optional[GenerationResult]:
+        schema_ctx = self._prepare_schema_context(schema, relationships)
+        last_error: Optional[str] = None
+        last_sql: Optional[str] = None
+
+        for attempt in range(2):
+            if attempt == 0:
+                prompt = (
+                    "You are a DuckDB SQL expert. Given the schema below, write a single read-only "
+                    "DuckDB SQL SELECT query answering the question. Use double quotes around table "
+                    "and column identifiers. Return ONLY the SQL query.\n\n"
+                    f"SCHEMA:\n{schema_ctx}\n\n"
+                    f"QUESTION: {question}\nSQL:"
+                )
+            else:
+                prompt = (
+                    "The previous DuckDB SQL query failed validation. Fix it and return ONLY a single "
+                    "valid read-only DuckDB SQL SELECT query.\n\n"
+                    f"SCHEMA:\n{schema_ctx}\n\n"
+                    f"QUESTION: {question}\n"
+                    f"PREVIOUS SQL: {last_sql}\n"
+                    f"DUCKDB ERROR: {last_error}\nFIXED SQL:"
+                )
+
+            try:
+                resp = requests.post(
+                    f"{self.ollama_url}/api/generate",
+                    json={
+                        "model": self.ollama_model,
+                        "prompt": prompt,
+                        "stream": False,
+                        "options": {"temperature": 0.0, "num_predict": 256},
+                    },
+                    timeout=30,
+                )
+                if resp.status_code != 200:
+                    return None
+                raw = resp.json().get("response", "")
+                sql = _extract_sql_from_text(raw)
+                if not sql:
+                    return None
+                if validator is None:
+                    return GenerationResult(
+                        sql=sql,
+                        provider=f"ollama:{self.ollama_model}",
+                        explanation=f"Generated by local Ollama ({self.ollama_model}).",
+                        warnings=[],
+                    )
+                ok, err = validator(sql)
+                if ok:
+                    note = (
+                        f"Generated by Ollama ({self.ollama_model}) and repaired on retry."
+                        if attempt > 0
+                        else f"Generated by local Ollama ({self.ollama_model})."
+                    )
+                    return GenerationResult(
+                        sql=sql,
+                        provider=f"ollama:{self.ollama_model}",
+                        explanation=note,
+                        warnings=[],
+                    )
+                last_sql, last_error = sql, err
+            except Exception as e:
+                logger.warning("Ollama generation error: %s", e)
+                return None
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Provider 2: Local T5 (now WITH real schema context)
+    # ------------------------------------------------------------------
+    def _ai_nl2sql_t5(
+        self,
+        schema: Dict[str, Any],
+        question: str,
+        relationships: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        if not self.model_loaded or self.tokenizer is None or self.model is None:
+            return None
+        try:
+            import torch
+
+            ctx = self._prepare_schema_context(schema, relationships)
+            prompt = f"translate to DuckDB SQL: {question} | schema: {ctx}"
+            inputs = self.tokenizer(
+                prompt,
+                return_tensors="pt",
+                max_length=512,
+                truncation=True,
+                padding=True,
+            ).to(self.device)
+            with torch.no_grad():
+                outputs = self.model.generate(
+                    **inputs,
+                    max_length=160,
+                    num_beams=3,
+                    early_stopping=True,
+                    do_sample=False,
+                )
+            sql = _extract_sql_from_text(
+                self.tokenizer.decode(outputs[0], skip_special_tokens=True)
+            )
+            if sql and "SELECT" in sql.upper():
+                if "LIMIT" not in sql.upper() and "COUNT(" not in sql.upper():
+                    sql += " LIMIT 100"
+                return sql
+        except Exception as e:
+            logger.warning("T5 SQL generation failed: %s", e)
+        return None
+
+    # ------------------------------------------------------------------
+    # Provider 3: Upgraded Schema-Aware Multi-Table DuckDB Rule Engine
+    # ------------------------------------------------------------------
+    def _select_target_table(
+        self, schema: Dict[str, Any], query_lower: str
+    ) -> str:
+        """Pick the table whose name and columns best match the question."""
+        best_table = next(iter(schema.keys()))
+        best_score = -1
+        q_tokens = set(re.findall(r"[a-z0-9_]+", query_lower)) - _STOPWORDS
+
+        for tname, tinfo in schema.items():
+            score = 0
+            t_low = tname.lower()
+            t_words = set(re.findall(r"[a-z0-9]+", t_low))
+            if t_low in query_lower:
+                score += 10
+            score += 4 * len(q_tokens & t_words)
+            for col in tinfo.get("columns", []):
+                c_low = col["name"].lower()
+                c_words = set(re.findall(r"[a-z0-9]+", c_low))
+                if c_low in query_lower:
+                    score += 5
+                else:
+                    score += 2 * len(q_tokens & c_words)
+            if score > best_score:
+                best_score = score
+                best_table = tname
+        return best_table
+
+    def _find_join_request(
+        self,
+        schema: Dict[str, Any],
+        query_lower: str,
+        relationships: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        if len(schema) < 2 or not relationships:
+            return None
+        mentioned_tables = [
+            t for t in schema.keys()
+            if t.lower() in query_lower or t.lower().rstrip("s") in query_lower
+        ]
+        wants_join = "join" in query_lower or "combine" in query_lower or "across" in query_lower
+        if len(mentioned_tables) >= 2 or wants_join:
+            for rel in relationships:
+                if (
+                    rel["left_table"] in mentioned_tables
+                    and rel["right_table"] in mentioned_tables
+                ):
+                    return rel
+            if wants_join:
+                return relationships[0]
+        return None
+
+    def _is_numeric_col(self, col: Dict[str, Any]) -> bool:
+        return any(nt in (col.get("type") or "").upper() for nt in _NUMERIC_TYPES)
+
+    def _is_date_col(self, col: Dict[str, Any]) -> bool:
+        t_up = (col.get("type") or "").upper()
+        n_low = col["name"].lower()
+        return any(dt in t_up for dt in _DATE_TYPES) or "date" in n_low or "time" in n_low
+
+    def _is_text_col(self, col: Dict[str, Any]) -> bool:
+        t_up = (col.get("type") or "").upper()
+        return any(k in t_up for k in ("CHAR", "TEXT", "STRING"))
+
+    def _match_columns(self, table_info: Dict[str, Any], query_lower: str) -> List[Dict[str, Any]]:
+        q_tokens = set(re.findall(r"[a-z0-9]+", query_lower)) - _STOPWORDS
+        scored: List[Tuple[int, Dict[str, Any]]] = []
+        for col in table_info.get("columns", []):
+            name = col["name"]
+            low = name.lower()
+            spaced = low.replace("_", " ")
+            score = 0
+            if spaced in query_lower or low in query_lower:
+                score += 10
+            c_tokens = set(re.findall(r"[a-z0-9]+", low))
+            score += 3 * len(q_tokens & c_tokens)
+            # Semantic synonyms
+            if any(w in q_tokens for w in ("pay", "paid", "compensation", "wage", "income")) and "salary" in low:
+                score += 4
+            if any(w in q_tokens for w in ("cost", "spend", "spent", "price", "revenue", "sales", "amount")) and any(
+                k in low for k in ("cost", "price", "revenue", "sales", "amount", "total")
+            ):
+                score += 3
+            if score > 0:
+                scored.append((score, col))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [col for _, col in scored]
+
+    def _extract_where_clauses(
+        self,
+        table_name: str,
+        table_info: Dict[str, Any],
+        query: str,
+        connection: Optional[duckdb.DuckDBPyConnection],
+    ) -> List[str]:
+        clauses: List[str] = []
+        q_low = query.lower()
+        cols = table_info.get("columns", [])
+
+        # 1. Numeric comparisons: e.g. "salary > 50000", "age >= 30", "above 1000"
+        comp_patterns = [
+            (r"([a-z_][a-z0-9_]*)\s*(>=|<=|!=|>|<|=)\s*(-?\d+(?:\.\d+)?)", None),
+            (r"(?:greater than|more than|above|over|exceeds?)\s*(-?\d+(?:\.\d+)?)", ">"),
+            (r"(?:less than|fewer than|below|under)\s*(-?\d+(?:\.\d+)?)", "<"),
+            (r"(?:at least)\s*(-?\d+(?:\.\d+)?)", ">="),
+            (r"(?:at most)\s*(-?\d+(?:\.\d+)?)", "<="),
+        ]
+        m = re.search(comp_patterns[0][0], q_low)
+        if m:
+            raw_col, op, val = m.group(1), m.group(2), m.group(3)
+            matched = next((c for c in cols if raw_col in c["name"].lower() and self._is_numeric_col(c)), None)
+            if matched:
+                clauses.append(f"{_quote_ident(matched['name'])} {op} {val}")
+        else:
+            num_cols = [c for c in self._match_columns(table_info, q_low) if self._is_numeric_col(c)]
+            if not num_cols:
+                num_cols = [c for c in cols if self._is_numeric_col(c)]
+            for pat, op in comp_patterns[1:]:
+                m2 = re.search(pat, q_low)
+                if m2 and num_cols:
+                    val = m2.group(1)
+                    clauses.append(f"{_quote_ident(num_cols[0]['name'])} {op} {val}")
+                    break
+
+        # 2. Between X and Y
+        bm = re.search(r"between\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)", q_low)
+        if bm:
+            num_cols = [c for c in self._match_columns(table_info, q_low) if self._is_numeric_col(c)]
+            if num_cols:
+                clauses.append(
+                    f"{_quote_ident(num_cols[0]['name'])} BETWEEN {bm.group(1)} AND {bm.group(2)}"
+                )
+
+        # 3. Date / Year filters: "after 2021", "before 2024", "in 2023"
+        date_cols = [c for c in cols if self._is_date_col(c)]
+        if date_cols:
+            dc = _quote_ident(date_cols[0]["name"])
+            if ym := re.search(r"\b(after|since)\s+(\d{4})\b", q_low):
+                clauses.append(f"TRY_CAST({dc} AS DATE) >= DATE '{ym.group(2)}-01-01'")
+            elif ym := re.search(r"\bbefore\s+(\d{4})\b", q_low):
+                clauses.append(f"TRY_CAST({dc} AS DATE) < DATE '{ym.group(1)}-01-01'")
+            elif ym := re.search(r"\bin\s+(20\d{2}|19\d{2})\b", q_low):
+                clauses.append(f"YEAR(TRY_CAST({dc} AS DATE)) = {ym.group(1)}")
+
+        # 4. Data-grounded categorical value matching (no hardcoded values!)
+        if connection is not None and not clauses:
+            q_table = _quote_ident(table_name)
+            text_cols = [c for c in cols if self._is_text_col(c)]
+            for col in text_cols[:6]:
+                cname = col["name"]
+                qc = _quote_ident(cname)
+                try:
+                    rows = connection.execute(
+                        f"SELECT DISTINCT {qc} FROM {q_table} "
+                        f"WHERE {qc} IS NOT NULL LIMIT 30"
+                    ).fetchall()
+                except Exception:
+                    continue
+                for (val,) in rows:
+                    sval = str(val).strip()
+                    if len(sval) < 2 or len(sval) > 40:
+                        continue
+                    # Match whole word/phrase inside user's question
+                    if re.search(rf"\b{re.escape(sval.lower())}\b", q_low):
+                        safe_val = sval.replace("'", "''")
+                        clauses.append(f"LOWER({qc}) = LOWER('{safe_val}')")
+                        break
+                if clauses:
+                    break
+
+        return clauses
+
+    def _rule_based_nl2sql(
+        self,
+        schema: Dict[str, Any],
+        query: str,
+        relationships: List[Dict[str, Any]],
+        connection: Optional[duckdb.DuckDBPyConnection],
+    ) -> Tuple[str, str]:
+        q_low = query.lower().strip()
+
+        # Multi-table JOIN check
+        rel = self._find_join_request(schema, q_low, relationships)
+        if rel:
+            lt, lc = rel["left_table"], rel["left_column"]
+            rt, rc = rel["right_table"], rel["right_column"]
+            if any(k in q_low for k in ("count", "how many")):
+                sql = (
+                    f"SELECT COUNT(*) AS row_count FROM {_quote_ident(lt)} AS l "
+                    f"INNER JOIN {_quote_ident(rt)} AS r "
+                    f"ON l.{_quote_ident(lc)} = r.{_quote_ident(rc)}"
+                )
+                return sql, f"Joined {lt} and {rt} on {lc} = {rc} and counted matches."
+            sql = (
+                f"SELECT * FROM {_quote_ident(lt)} AS l "
+                f"INNER JOIN {_quote_ident(rt)} AS r "
+                f"ON l.{_quote_ident(lc)} = r.{_quote_ident(rc)} LIMIT 100"
+            )
+            return sql, f"Joined {lt} and {rt} on {lc} = {rc}."
+
+        table_name = self._select_target_table(schema, q_low)
+        tinfo = schema[table_name]
+        q_table = _quote_ident(table_name)
+        cols = tinfo.get("columns", [])
+        matched = self._match_columns(tinfo, q_low)
+        numeric_matched = [c for c in matched if self._is_numeric_col(c)]
+        all_numeric = [c for c in cols if self._is_numeric_col(c)]
+        cat_matched = [c for c in matched if not self._is_numeric_col(c) and not self._is_date_col(c)]
+        all_cat = [c for c in cols if self._is_text_col(c)]
+
+        where_clauses = self._extract_where_clauses(table_name, tinfo, query, connection)
+        where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        # Check aggregation intent
+        agg_fn = None
+        agg_label = None
+        if any(w in q_low for w in ("average", "avg", "mean")):
+            agg_fn, agg_label = "AVG", "avg"
+        elif any(w in q_low for w in ("median",)):
+            agg_fn, agg_label = "MEDIAN", "median"
+        elif any(w in q_low for w in ("sum", "total")):
+            agg_fn, agg_label = "SUM", "total"
+        elif any(w in q_low for w in ("count", "how many", "number of")):
+            agg_fn, agg_label = "COUNT", "count"
+
+        # Group-by detection: "by <col>", "per <col>", "grouped by <col>"
+        group_col = None
+        gm = re.search(r"\b(?:grouped by|group by|by|per)\s+([a-z0-9_ ]+)", q_low)
+        if gm:
+            after_by = gm.group(1).strip()
+            group_candidates = self._match_columns(tinfo, after_by)
+            if group_candidates:
+                group_col = group_candidates[0]
+
+        # DISTINCT / unique list
+        if any(w in q_low for w in ("distinct", "unique")) and matched:
+            mc = _quote_ident(matched[0]["name"])
+            return (
+                f"SELECT DISTINCT {mc} FROM {q_table}{where_sql} ORDER BY {mc} LIMIT 100",
+                f"Listed distinct values of {matched[0]['name']} from {table_name}.",
+            )
+
+        # Top / Bottom N
+        tm = re.search(r"\b(top|bottom|highest|lowest|largest|smallest)\s*(\d+)?\b", q_low)
+        if tm and not agg_fn:
+            keyword = tm.group(1)
+            limit_n = int(tm.group(2)) if tm.group(2) else (1 if keyword in ("highest", "lowest", "largest", "smallest") else 5)
+            limit_n = max(1, min(limit_n, 100))
+            direction = "ASC" if keyword in ("bottom", "lowest", "smallest") else "DESC"
+            target_num = numeric_matched[0] if numeric_matched else (all_numeric[0] if all_numeric else None)
+            if target_num:
+                qn = _quote_ident(target_num["name"])
+                return (
+                    f"SELECT * FROM {q_table}{where_sql} ORDER BY {qn} {direction} LIMIT {limit_n}",
+                    f"Returned {keyword} {limit_n} rows ordered by {target_num['name']} ({direction}).",
+                )
+
+        # Grouped aggregation
+        if agg_fn and (group_col or "group by" in q_low or "grouped by" in q_low):
+            gcol = group_col or (cat_matched[0] if cat_matched else (all_cat[0] if all_cat else None))
+            if gcol:
+                qg = _quote_ident(gcol["name"])
+                if agg_fn == "COUNT":
+                    return (
+                        f"SELECT {qg}, COUNT(*) AS row_count FROM {q_table}{where_sql} "
+                        f"GROUP BY {qg} ORDER BY row_count DESC LIMIT 100",
+                        f"Counted rows in {table_name} grouped by {gcol['name']}.",
+                    )
+                target_num = numeric_matched[0] if numeric_matched else (all_numeric[0] if all_numeric else None)
+                if target_num:
+                    qn = _quote_ident(target_num["name"])
+                    alias = f"{agg_label}_{target_num['name']}"
+                    return (
+                        f"SELECT {qg}, ROUND({agg_fn}({qn}), 2) AS {_quote_ident(alias)} "
+                        f"FROM {q_table}{where_sql} GROUP BY {qg} ORDER BY {_quote_ident(alias)} DESC LIMIT 100",
+                        f"Calculated {agg_fn}({target_num['name']}) grouped by {gcol['name']}.",
+                    )
+
+        # Scalar aggregations
+        if agg_fn == "COUNT":
+            return (
+                f"SELECT COUNT(*) AS row_count FROM {q_table}{where_sql}",
+                f"Counted matching rows in {table_name}.",
+            )
+        if agg_fn in ("AVG", "SUM", "MEDIAN"):
+            target_num = numeric_matched[0] if numeric_matched else (all_numeric[0] if all_numeric else None)
+            if target_num:
+                qn = _quote_ident(target_num["name"])
+                alias = f"{agg_label}_{target_num['name']}"
+                return (
+                    f"SELECT ROUND({agg_fn}({qn}), 2) AS {_quote_ident(alias)} FROM {q_table}{where_sql}",
+                    f"Computed {agg_fn}({target_num['name']}) on {table_name}.",
+                )
+
+        # Min / Max scalar vs row
+        if any(w in q_low for w in ("maximum", "max", "minimum", "min")):
+            is_min = any(w in q_low for w in ("minimum", "min"))
+            fn = "MIN" if is_min else "MAX"
+            target_num = numeric_matched[0] if numeric_matched else (all_numeric[0] if all_numeric else None)
+            if target_num:
+                qn = _quote_ident(target_num["name"])
+                return (
+                    f"SELECT {fn}({qn}) AS {_quote_ident(fn.lower() + '_' + target_num['name'])} FROM {q_table}{where_sql}",
+                    f"Computed {fn}({target_num['name']}) on {table_name}.",
+                )
+
+        # Explicit column projection (if specific columns were requested without wildcard words)
+        if matched and not where_clauses and not any(w in q_low for w in ("show all", "all rows", "everything", "preview")):
+            proj = ", ".join(_quote_ident(c["name"]) for c in matched[:6])
+            return (
+                f"SELECT {proj} FROM {q_table} LIMIT 100",
+                f"Selected matching column(s) from {table_name}.",
+            )
+
+        # Filtered preview or default table preview
+        if where_clauses:
+            return (
+                f"SELECT * FROM {q_table}{where_sql} LIMIT 100",
+                f"Filtered {table_name} using detected condition(s).",
+            )
+        return (
+            f"SELECT * FROM {q_table} LIMIT 100",
+            f"Previewed first 100 rows from {table_name}.",
+        )

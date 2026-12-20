@@ -1,74 +1,119 @@
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const { spawn } = require('child_process');
+const http = require('http');
 const path = require('path');
-const isDev = process.env.NODE_ENV === 'development';
+
+const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
+const BACKEND_PORT = 8000;
+const HEALTH_URL = `http://127.0.0.1:${BACKEND_PORT}/health`;
 
 let mainWindow;
 let backendProcess;
 
-// Backend process management
+function getBackendExecutableName() {
+  return process.platform === 'win32'
+    ? 'dataquery-ai-backend.exe'
+    : 'dataquery-ai-backend';
+}
+
+function waitForBackend(timeoutMs = 20000, intervalMs = 300) {
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const check = () => {
+      const req = http.get(HEALTH_URL, (res) => {
+        res.resume();
+        if (res.statusCode === 200) {
+          resolve(true);
+          return;
+        }
+        retry();
+      });
+      req.on('error', retry);
+      req.setTimeout(1000, () => {
+        req.destroy();
+        retry();
+      });
+    };
+
+    const retry = () => {
+      if (Date.now() - start >= timeoutMs) {
+        resolve(false);
+        return;
+      }
+      setTimeout(check, intervalMs);
+    };
+
+    check();
+  });
+}
+
 function startBackend() {
-  const backendPath = isDev 
-    ? path.join(__dirname, '../../backend/main.py')
-    : path.join(process.resourcesPath, 'backend', 'main.exe');
-  
+  const backendDir = path.join(__dirname, '../../backend');
   if (isDev) {
-    // Development: run Python script directly
-    backendProcess = spawn('python', [backendPath], {
-      cwd: path.dirname(backendPath),
-      stdio: 'pipe'
+    // Prefer uv in development, fallback to python
+    const cmd = process.platform === 'win32' ? 'uv.exe' : 'uv';
+    backendProcess = spawn(cmd, ['run', 'python', 'main.py'], {
+      cwd: backendDir,
+      stdio: 'pipe',
+    });
+    backendProcess.on('error', () => {
+      backendProcess = spawn('python', [path.join(backendDir, 'main.py')], {
+        cwd: backendDir,
+        stdio: 'pipe',
+      });
     });
   } else {
-    // Production: run compiled executable
-    backendProcess = spawn(backendPath, [], {
-      stdio: 'pipe'
+    const exePath = path.join(
+      process.resourcesPath,
+      'backend',
+      getBackendExecutableName()
+    );
+    backendProcess = spawn(exePath, [], {
+      cwd: path.join(process.resourcesPath, 'backend'),
+      stdio: 'pipe',
     });
   }
 
-  backendProcess.stdout.on('data', (data) => {
-    console.log(`Backend stdout: ${data}`);
-  });
-
-  backendProcess.stderr.on('data', (data) => {
-    console.error(`Backend stderr: ${data}`);
-  });
-
-  backendProcess.on('close', (code) => {
-    console.log(`Backend process exited with code ${code}`);
-  });
-
-  backendProcess.on('error', (error) => {
-    console.error('Failed to start backend process:', error);
-  });
+  if (backendProcess) {
+    backendProcess.stdout?.on('data', (data) => {
+      console.log(`[Backend] ${data}`);
+    });
+    backendProcess.stderr?.on('data', (data) => {
+      console.error(`[Backend] ${data}`);
+    });
+    backendProcess.on('close', (code) => {
+      console.log(`Backend process exited with code ${code}`);
+    });
+  }
 }
 
 function stopBackend() {
   if (backendProcess) {
-    backendProcess.kill();
+    try {
+      backendProcess.kill();
+    } catch (_) {}
     backendProcess = null;
   }
 }
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    minWidth: 800,
-    minHeight: 600,
+    width: 1280,
+    height: 840,
+    minWidth: 900,
+    minHeight: 620,
+    backgroundColor: '#070A10',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      enableRemoteModule: false,
-      preload: path.join(__dirname, 'preload.js')
+      preload: path.join(__dirname, 'preload.js'),
     },
     titleBarStyle: 'default',
-    show: false
+    show: false,
   });
 
-  // Load the app
   if (isDev) {
     mainWindow.loadURL('http://localhost:5173');
-    mainWindow.webContents.openDevTools();
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
@@ -82,12 +127,13 @@ function createWindow() {
   });
 }
 
-// App event handlers
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   startBackend();
-  
-  // Wait a moment for backend to start, then create window
-  setTimeout(createWindow, 2000);
+  const ready = await waitForBackend();
+  if (!ready) {
+    console.warn('Backend health check timed out; opening UI anyway.');
+  }
+  createWindow();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -107,26 +153,8 @@ app.on('before-quit', () => {
   stopBackend();
 });
 
-// IPC handlers
-ipcMain.handle('show-message-box', async (event, options) => {
-  const result = await dialog.showMessageBox(mainWindow, options);
-  return result;
-});
-
-ipcMain.handle('show-open-dialog', async (event, options) => {
-  const result = await dialog.showOpenDialog(mainWindow, options);
-  return result;
-});
-
-ipcMain.handle('show-save-dialog', async (event, options) => {
-  const result = await dialog.showSaveDialog(mainWindow, options);
-  return result;
-});
-
-ipcMain.handle('get-app-version', () => {
-  return app.getVersion();
-});
-
-ipcMain.handle('quit-app', () => {
-  app.quit();
-});
+ipcMain.handle('show-message-box', async (_, options) => dialog.showMessageBox(mainWindow, options));
+ipcMain.handle('show-open-dialog', async (_, options) => dialog.showOpenDialog(mainWindow, options));
+ipcMain.handle('show-save-dialog', async (_, options) => dialog.showSaveDialog(mainWindow, options));
+ipcMain.handle('get-app-version', () => app.getVersion());
+ipcMain.handle('quit-app', () => app.quit());

@@ -7,28 +7,26 @@ import ChatInterface from './ChatInterface'
 import { apiService } from '../services/api'
 
 const MainInterface = () => {
-  const { 
-    currentView, 
-    currentSessionId, 
+  const {
+    currentView,
+    currentSessionId,
     setCurrentSession,
-    sidebarOpen 
+    setEngineStatus,
+    sidebarOpen,
   } = useAppStore()
 
   useEffect(() => {
-    // Create a session when the app starts
     if (!currentSessionId) {
-      createNewSession()
+      apiService
+        .createSession()
+        .then((res) => setCurrentSession(res.session_id))
+        .catch((err) => console.error('Failed to create session:', err))
     }
-  }, [currentSessionId])
-
-  const createNewSession = async () => {
-    try {
-      const response = await apiService.createSession()
-      setCurrentSession(response.session_id)
-    } catch (error) {
-      console.error('Failed to create session:', error)
-    }
-  }
+    apiService
+      .getEngineStatus()
+      .then((res) => setEngineStatus(res))
+      .catch(() => setEngineStatus(null))
+  }, [currentSessionId, setCurrentSession, setEngineStatus])
 
   const renderMainContent = () => {
     switch (currentView) {
@@ -44,12 +42,14 @@ const MainInterface = () => {
   }
 
   return (
-    <div className="flex h-screen bg-gray-50">
+    <div className="flex h-screen liquid-canvas text-[var(--text-primary)]">
       <Sidebar />
-      <main className={`flex-1 transition-all duration-300 ${sidebarOpen ? 'ml-64' : 'ml-0'}`}>
-        <div className="h-full overflow-hidden">
-          {renderMainContent()}
-        </div>
+      <main
+        className={`flex-1 transition-all duration-300 ${
+          sidebarOpen ? 'ml-64' : 'ml-0'
+        }`}
+      >
+        <div className="h-full overflow-hidden">{renderMainContent()}</div>
       </main>
     </div>
   )

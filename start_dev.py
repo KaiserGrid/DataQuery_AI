@@ -1,139 +1,109 @@
 #!/usr/bin/env python3
 """
-Development startup script for DataQuery AI
-Starts both backend and frontend in development mode
+Development startup script for DataQuery AI.
+Prefers `uv run python main.py` for the backend and `npm run dev` for the frontend.
 """
 
+from __future__ import annotations
+
+import shutil
 import subprocess
 import sys
-import time
-import os
-from pathlib import Path
-import signal
 import threading
+import time
+from pathlib import Path
 
-def start_backend():
-    """Start the backend server"""
+
+def start_backend() -> subprocess.Popen | None:
     backend_dir = Path("backend")
-    python_exe = backend_dir / "venv" / "Scripts" / "python.exe"
-    
-    if not python_exe.exists():
-        print("❌ Backend virtual environment not found!")
-        print("💡 Run: cd backend && python -m venv venv && .\\venv\\Scripts\\python.exe -m pip install -r requirements.txt")
-        return None
-    
-    print("🚀 Starting backend server...")
+    if shutil.which("uv"):
+        cmd = ["uv", "run", "python", "main.py"]
+    else:
+        venv_py = (
+            backend_dir / "venv" / "Scripts" / "python.exe"
+            if sys.platform == "win32"
+            else backend_dir / "venv" / "bin" / "python"
+        )
+        if not venv_py.exists():
+            print("Backend environment not found. Install uv or create backend/venv.")
+            return None
+        cmd = [str(venv_py), "main.py"]
+
+    print(f"Starting backend: {' '.join(cmd)}")
     return subprocess.Popen(
-        [str(python_exe), "main.py"],
+        cmd,
         cwd=backend_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
-        universal_newlines=True
     )
 
-def start_frontend():
-    """Start the frontend development server"""
+
+def start_frontend() -> subprocess.Popen | None:
     frontend_dir = Path("frontend")
-    
     if not (frontend_dir / "node_modules").exists():
-        print("❌ Frontend dependencies not installed!")
-        print("💡 Run: cd frontend && npm install")
+        print("Frontend dependencies missing. Run: cd frontend && npm install")
         return None
-    
-    print("🚀 Starting frontend development server...")
+    npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"
+    print("Starting frontend dev server...")
     return subprocess.Popen(
-        ["npm", "run", "dev"],
+        [npm_cmd, "run", "dev"],
         cwd=frontend_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
-        universal_newlines=True
     )
 
-def monitor_process(process, name):
-    """Monitor a process and print its output"""
-    try:
-        for line in process.stdout:
-            print(f"[{name}] {line.strip()}")
-    except:
-        pass
 
-def main():
-    """Main function to start both services"""
-    print("🎯 DataQuery AI Development Server")
+def stream_output(proc: subprocess.Popen, label: str) -> None:
+    if not proc.stdout:
+        return
+    for line in proc.stdout:
+        print(f"[{label}] {line.rstrip()}")
+
+
+def main() -> int:
+    print("DataQuery AI Dev Server (uv-first)")
     print("=" * 40)
-    
-    processes = []
-    threads = []
-    
+    procs: list[tuple[str, subprocess.Popen]] = []
+
     try:
-        # Start backend
-        backend_process = start_backend()
-        if backend_process:
-            processes.append(("backend", backend_process))
-            backend_thread = threading.Thread(
-                target=monitor_process, 
-                args=(backend_process, "BACKEND"),
-                daemon=True
-            )
-            backend_thread.start()
-            threads.append(backend_thread)
-            
-            # Wait a bit for backend to start
-            time.sleep(3)
-        
-        # Start frontend
-        frontend_process = start_frontend()
-        if frontend_process:
-            processes.append(("frontend", frontend_process))
-            frontend_thread = threading.Thread(
-                target=monitor_process, 
-                args=(frontend_process, "FRONTEND"),
-                daemon=True
-            )
-            frontend_thread.start()
-            threads.append(frontend_thread)
-        
-        if not processes:
-            print("❌ Failed to start any services!")
+        bp = start_backend()
+        if bp:
+            procs.append(("BACKEND", bp))
+            threading.Thread(target=stream_output, args=(bp, "BACKEND"), daemon=True).start()
+            time.sleep(2)
+
+        fp = start_frontend()
+        if fp:
+            procs.append(("FRONTEND", fp))
+            threading.Thread(target=stream_output, args=(fp, "FRONTEND"), daemon=True).start()
+
+        if not procs:
             return 1
-        
-        print("\n✅ Services started successfully!")
-        print("🌐 Backend API: http://127.0.0.1:8000")
-        print("🌐 Frontend Dev: http://localhost:5173")
-        print("📚 API Docs: http://127.0.0.1:8000/docs")
-        print("\n💡 Press Ctrl+C to stop all services")
-        
-        # Wait for processes
+
+        print("\nBackend API: http://127.0.0.1:8000 (docs: /docs)")
+        print("Frontend:    http://localhost:5173")
+        print("Press Ctrl+C to stop.\n")
+
         while True:
             time.sleep(1)
-            # Check if any process has died
-            for name, process in processes:
-                if process.poll() is not None:
-                    print(f"❌ {name} process has stopped!")
-                    return 1
-    
+            for name, p in procs:
+                if p.poll() is not None:
+                    print(f"{name} exited with code {p.returncode}")
+                    return p.returncode or 1
     except KeyboardInterrupt:
-        print("\n🛑 Shutting down services...")
-        
-        # Terminate all processes
-        for name, process in processes:
-            print(f"   Stopping {name}...")
+        print("\nShutting down...")
+        for _, p in procs:
             try:
-                process.terminate()
-                process.wait(timeout=5)
+                p.terminate()
+                p.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                process.kill()
-        
-        print("✅ All services stopped.")
+                p.kill()
         return 0
-    
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        return 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
